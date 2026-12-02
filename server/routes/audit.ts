@@ -8,6 +8,7 @@ import { ok, fail } from '../lib/http.js';
 import { getSupabaseAdminClient } from '../lib/supabaseAdmin.js';
 import { logAuditEvent } from '../lib/auditLogger.js';
 import { getGlobalPlatformSettings } from './platformSettings.js';
+import { requireOrgRole } from '../middleware/auth.js';
 
 export interface AuditLogEntry {
   id: string;
@@ -53,7 +54,7 @@ function inferSeverity(action: string): 'info' | 'warning' | 'critical' {
 export function createAuditRouter(): Router {
   const r = Router({ mergeParams: true });
 
-  r.get('/', async (req: Request, res: Response) => {
+  r.get('/', requireOrgRole('owner', 'admin', 'accountant'), async (req: Request, res: Response) => {
     const rawOrg = req.orgMembership?.organizationId ?? req.params.organizationId;
     const orgId = Array.isArray(rawOrg) ? rawOrg[0] : String(rawOrg ?? '');
     const {

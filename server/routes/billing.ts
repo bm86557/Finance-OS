@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { getSupabaseAdminClient } from '../lib/supabaseAdmin.js';
 import { ok, fail, notFound } from '../lib/http.js';
 import { env } from '../config/env.js';
-import { requirePermission } from '../middleware/auth.js';
+import { requirePermission, requireOrgRole } from '../middleware/auth.js';
 import { logAuditEvent } from '../lib/auditLogger.js';
 import { stripeService, type PlatformPlan, type OrganizationSubscription, type BillingInvoice } from '../services/stripeService.js';
 import {
@@ -288,7 +288,7 @@ export function createBillingRouter(): Router {
   });
 
   // GET /api/v1/organizations/:organizationId/billing/invoices
-  router.get('/invoices', async (req: Request, res: Response) => {
+  router.get('/invoices', requireOrgRole('owner', 'admin', 'accountant'), async (req: Request, res: Response) => {
     const orgId = getOrgId(req);
     if (!orgId) return fail(res, 'Missing organization ID', 400);
 

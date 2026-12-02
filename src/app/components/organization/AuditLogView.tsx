@@ -55,20 +55,38 @@ export function AuditLogView() {
     [orgId]
   );
 
-  // Map service data to view model safely
+  const normalizeActionBucket = (rawAction: string): string => {
+    const a = String(rawAction || '').toLowerCase();
+    if (a.includes('delete') || a.includes('void') || a.includes('remove') || a.includes('revok')) return 'deleted';
+    if (a.includes('import')) return 'imported';
+    if (a.includes('export')) return 'exported';
+    if (a.includes('setting') || a.includes('policy') || a.includes('period') || a.includes('ai_config')) return 'settings_changed';
+    if (a.includes('edit') || a.includes('update') || a.includes('patch') || a.includes('revis') || a.includes('override')) return 'edited';
+    if (a.includes('create') || a.includes('add') || a.includes('issue') || a.includes('post') || a.includes('approve') || a.includes('settle')) return 'created';
+    return a || 'activity';
+  };
+
+  // Map service data to view model safely, preserving real actor role & field diffs
   const logs: AuditEntry[] = (rawLogs || []).map(l => ({
     id: l.id,
-    user: { name: l.userName || 'System Admin', role: 'admin' },
+    user: { name: l.userName || 'System', role: (l as any).userRole || 'member' },
     action: (l.action || 'activity').toLowerCase(),
     entityType: (l.resource || 'financial').toLowerCase(),
-    entityName: l.details || 'System event',
+    entityName: l.details || (l as any).description || 'System event',
+    changes: Array.isArray((l as any).changes)
+      ? (l as any).changes.map((c: any) => ({
+        field: String(c.field ?? c.key ?? 'field'),
+        oldValue: String(c.oldValue ?? c.before ?? '—'),
+        newValue: String(c.newValue ?? c.after ?? '—'),
+      }))
+      : undefined,
     timestamp: l.timestamp ? new Date(l.timestamp).toLocaleString() : new Date().toLocaleString(),
     rawTimestamp: l.timestamp || new Date().toISOString(),
     metadata: { ipAddress: l.ipAddress || '127.0.0.1' },
   }));
 
   const getActionIcon = (action: string) => {
-    switch (action) {
+    switch (normalizeActionBucket(action)) {
       case 'created':
         return <PlusCircle className="size-4 text-green-400" />;
       case 'edited':
@@ -87,7 +105,7 @@ export function AuditLogView() {
   };
 
   const getActionColor = (action: string) => {
-    switch (action) {
+    switch (normalizeActionBucket(action)) {
       case 'created':
         return 'bg-green-500/20 text-green-400 border-green-500/30';
       case 'edited':
@@ -133,8 +151,8 @@ export function AuditLogView() {
 
   const filteredLogs = logs.filter(log => {
     if (filterUser && !log.user?.name?.toLowerCase().includes(filterUser.toLowerCase())) return false;
-    if (filterAction !== 'all' && log.action !== filterAction) return false;
-    if (filterEntity !== 'all' && log.entityType !== filterEntity) return false;
+    if (filterAction !== 'all' && log.action !== filterAction && normalizeActionBucket(log.action) !== filterAction) return false;
+    if (filterEntity !== 'all' && !log.entityType.includes(filterEntity)) return false;
     if (dateFrom && log.rawTimestamp && new Date(log.rawTimestamp) < new Date(`${dateFrom}T00:00:00`)) return false;
     if (dateTo && log.rawTimestamp && new Date(log.rawTimestamp) > new Date(`${dateTo}T23:59:59`)) return false;
     return true;

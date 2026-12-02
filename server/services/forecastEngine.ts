@@ -544,11 +544,11 @@ export function computeCashFlowForecast(input: EngineInput): {
     monthlyBreakdown.push(histRowsReversed[i]);
   }
 
-  // Append projected future months from daily forecast series
+  // Append projected future months from daily forecast series (including remaining projected days of current month!)
   const projectedMonthMap = new Map<string, { income: number; expense: number; balance: number; days: number }>();
   for (const day of forecasts) {
     const ym = day.date.substring(0, 7);
-    if (ym <= todayMonth) continue;
+    if (ym < todayMonth) continue;
     const cur = projectedMonthMap.get(ym) || { income: 0, expense: 0, balance: day.balance, days: 0 };
     cur.income += day.income;
     cur.expense += day.expense;

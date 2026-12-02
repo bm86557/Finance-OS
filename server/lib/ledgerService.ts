@@ -33,17 +33,35 @@ export async function assertFiscalPeriodOpen(
   const isoDate = String(entryDate || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return { open: true };
   try {
+    // 1. Primary table: accounting_periods (used by Settings, Transactions, Imports, Recurring)
+    const { data: accPeriods, error: accErr } = await sb
+      .from('accounting_periods')
+      .select('id, name, status, start_date, end_date')
+      .eq('organization_id', organizationId)
+      .in('status', ['soft_closed', 'locked'])
+      .lte('start_date', isoDate)
+      .gte('end_date', isoDate)
+      .limit(1);
+
+    if (!accErr && accPeriods && accPeriods.length > 0) {
+      const p = accPeriods[0];
+      return {
+        open: false,
+        error: `Posting blocked: accounting period "${p.name || p.start_date}" is ${p.status} for date ${isoDate} (Handoff §8, §33 #5).`,
+      };
+    }
+
+    // 2. Legacy/secondary table: fiscal_periods
     const { data, error } = await sb
       .from('fiscal_periods')
       .select('id, name, status, start_date, end_date')
       .eq('organization_id', organizationId)
-      .in('status', ['soft_closed', 'closed'])
+      .in('status', ['soft_closed', 'closed', 'locked'])
       .lte('start_date', isoDate)
       .gte('end_date', isoDate)
       .limit(1);
 
     if (error) {
-      // Gracefully allow if fiscal_periods table does not exist in older schemas
       if (error.message?.includes('does not exist') || error.code === '42P01') {
         return { open: true };
       }

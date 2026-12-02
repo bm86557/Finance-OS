@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useState, useMemo } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
 import { Button } from '../ui/button';
 import { Badge } from '../ui/badge';
-import { 
-  TrendingUp, 
+import {
+  TrendingUp,
   TrendingDown,
   Wallet,
   CreditCard,
@@ -15,9 +15,13 @@ import {
   Building2,
   Zap,
   ArrowUpRight,
-  ArrowDownRight
+  ArrowDownRight,
 } from 'lucide-react';
 import { formatCurrency } from '@/lib/formatters';
+import { useAuth } from '@/contexts/AuthContext';
+import { useOrgServices } from '@/hooks/useOrgServices';
+import { useService } from '@/hooks/useService';
+import { useOrgWorkspaceNav } from './OrgWorkspaceNavContext';
 import { LineChart, Line, ResponsiveContainer } from 'recharts';
 
 interface NetWorthWidgetProps {
@@ -26,50 +30,84 @@ interface NetWorthWidgetProps {
   className?: string;
 }
 
-// Mock data
-const mockNetWorth = {
-  current: 4750000,
-  previous: 4200000,
-  change: 550000,
-  changePercent: 13.1,
-  assets: {
-    total: 7200000,
-    breakdown: [
-      { name: 'Cash & Bank', amount: 2500000, icon: Wallet },
-      { name: 'Accounts Receivable', amount: 1200000, icon: DollarSign },
-      { name: 'Fixed Assets', amount: 3500000, icon: Building2 },
-    ]
-  },
-  liabilities: {
-    total: 2450000,
-    breakdown: [
-      { name: 'Accounts Payable', amount: 450000, icon: CreditCard },
-      { name: 'Short-term Loans', amount: 500000, icon: CreditCard },
-      { name: 'Long-term Loans', amount: 1500000, icon: Building2 },
-    ]
-  },
-  trend: [
-    { month: 'Aug', value: 3800000 },
-    { month: 'Sep', value: 3950000 },
-    { month: 'Oct', value: 4100000 },
-    { month: 'Nov', value: 4200000 },
-    { month: 'Dec', value: 4500000 },
-    { month: 'Jan', value: 4750000 },
-  ]
-};
-
-export function NetWorthWidget({ 
-  variant = 'compact', 
+export function NetWorthWidget({
+  variant = 'compact',
   showTrend = true,
-  className = '' 
+  className = '',
 }: NetWorthWidgetProps) {
   const [isHidden, setIsHidden] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
 
-  const isPositive = mockNetWorth.change >= 0;
-  const percentChange = Math.abs(mockNetWorth.changePercent);
+  const { currentOrganization } = useAuth();
+  const svc = useOrgServices();
+  const nav = useOrgWorkspaceNav();
+  const currency = (currentOrganization?.currency || 'USD').toUpperCase();
 
-  // Mini variant - for dashboard cards
+  const { data: balanceSheet } = useService(
+    async () => ({ success: true, data: await svc.reports.getBalanceSheet() }),
+    [svc.orgId],
+    ['transactions', 'bank-accounts', 'loans', 'assets', 'inventory'],
+  );
+
+  const { data: dashboardSummary } = useService(
+    async () => ({ success: true, data: await svc.reports.getDashboardSummary() }),
+    [svc.orgId],
+    ['transactions', 'bank-accounts'],
+  );
+
+  const liveNetWorth = useMemo(() => {
+    const bs: any = balanceSheet || {};
+    const assetsTotal = Number(bs.totalAssets ?? bs.assets?.total ?? 0);
+    const liabilitiesTotal = Number(bs.totalLiabilities ?? bs.liabilities?.total ?? 0);
+    const current = Number(bs.netWorth ?? bs.equity?.total ?? (assetsTotal - liabilitiesTotal));
+
+    const cashAndBank = Number(bs.cashAndBank ?? bs.assets?.cash ?? 0);
+    const receivables = Number(bs.accountsReceivable ?? bs.assets?.receivables ?? 0);
+    const inventoryVal = Number(bs.inventoryValue ?? bs.assets?.inventory ?? 0);
+    const fixedAssets = Number(bs.fixedAssets ?? bs.assets?.fixedAssets ?? 0);
+
+    const accountsPayable = Number(bs.accountsPayable ?? bs.liabilities?.payables ?? 0);
+    const loansTotal = Number(bs.loansPayable ?? bs.liabilities?.loans ?? liabilitiesTotal);
+
+    const monthlyNet = Number((dashboardSummary as any)?.netProfit ?? (dashboardSummary as any)?.monthlyNetCashFlow ?? 0);
+    const previous = current - monthlyNet;
+    const change = monthlyNet;
+    const changePercent = previous !== 0 ? Math.round((change / Math.abs(previous)) * 1000) / 10 : 0;
+
+    const monthlyTrend: Array<{ month: string; value: number }> = Array.isArray((dashboardSummary as any)?.monthlyTrend)
+      ? (dashboardSummary as any).monthlyTrend.slice(-6).map((m: any) => ({
+          month: String(m.month || m.label || ''),
+          value: Number(m.net ?? m.balance ?? current),
+        }))
+      : [{ month: 'Now', value: current }];
+
+    return {
+      current,
+      previous,
+      change,
+      changePercent,
+      assets: {
+        total: assetsTotal,
+        breakdown: [
+          { name: 'Cash & Bank', amount: cashAndBank, icon: Wallet },
+          { name: 'Receivables & Inventory', amount: receivables + inventoryVal, icon: DollarSign },
+          { name: 'Fixed Assets', amount: fixedAssets, icon: Building2 },
+        ],
+      },
+      liabilities: {
+        total: liabilitiesTotal,
+        breakdown: [
+          { name: 'Payables & Accrued', amount: accountsPayable, icon: CreditCard },
+          { name: 'Loans & Liabilities', amount: Math.max(0, loansTotal - accountsPayable), icon: Building2 },
+        ],
+      },
+      trend: monthlyTrend,
+    };
+  }, [balanceSheet, dashboardSummary]);
+
+  const isPositive = liveNetWorth.change >= 0;
+  const percentChange = Math.abs(liveNetWorth.changePercent);
+
   if (variant === 'mini') {
     return (
       <div className={`p-4 bg-gradient-to-br from-purple-500/10 to-pink-500/10 border border-purple-500/20 rounded-lg ${className}`}>
@@ -91,18 +129,17 @@ export function NetWorthWidget({
           <div className="text-xl font-bold text-white">••••••</div>
         ) : (
           <div className="text-xl font-bold text-white">
-            {formatCurrency(mockNetWorth.current, 'PKR')}
+            {formatCurrency(liveNetWorth.current, currency)}
           </div>
         )}
         <div className={`flex items-center gap-1 mt-1 text-xs ${isPositive ? 'text-green-400' : 'text-red-400'}`}>
           {isPositive ? <TrendingUp className="size-3" /> : <TrendingDown className="size-3" />}
-          <span>{isPositive ? '+' : ''}{percentChange}% this month</span>
+          <span>{isPositive ? '+' : '-'}{percentChange}% this period</span>
         </div>
       </div>
     );
   }
 
-  // Compact variant - for sidebar or small spaces
   if (variant === 'compact') {
     return (
       <Card className={`bg-gradient-to-br from-purple-950/20 to-pink-950/20 border-purple-900/50 ${className}`}>
@@ -114,7 +151,7 @@ export function NetWorthWidget({
               </div>
               <div>
                 <p className="text-xs text-purple-400 font-medium uppercase">Net Worth</p>
-                <p className="text-xs text-slate-500">Assets - Liabilities</p>
+                <p className="text-xs text-slate-500">Assets - Liabilities ({currency})</p>
               </div>
             </div>
             <button
@@ -129,7 +166,7 @@ export function NetWorthWidget({
             <div className="text-3xl font-bold text-white mb-2">••••••••</div>
           ) : (
             <div className="text-3xl font-bold text-white mb-2">
-              {formatCurrency(mockNetWorth.current, 'PKR')}
+              {formatCurrency(liveNetWorth.current, currency)}
             </div>
           )}
 
@@ -137,26 +174,26 @@ export function NetWorthWidget({
             <div className={`flex items-center gap-1 ${isPositive ? 'text-green-400' : 'text-red-400'}`}>
               {isPositive ? <ArrowUpRight className="size-4" /> : <ArrowDownRight className="size-4" />}
               <span className="text-sm font-medium">
-                {formatCurrency(Math.abs(mockNetWorth.change), 'PKR')}
+                {formatCurrency(Math.abs(liveNetWorth.change), currency)}
               </span>
             </div>
             <Badge className={
-              isPositive 
+              isPositive
                 ? 'bg-green-500/20 text-green-400 border-green-500/30'
                 : 'bg-red-500/20 text-red-400 border-red-500/30'
             }>
-              {isPositive ? '+' : ''}{percentChange}%
+              {isPositive ? '+' : '-'}{percentChange}%
             </Badge>
           </div>
 
-          {showTrend && !isHidden && (
+          {showTrend && !isHidden && liveNetWorth.trend.length > 1 && (
             <div className="mb-4">
               <ResponsiveContainer width="100%" height={60}>
-                <LineChart data={mockNetWorth.trend}>
-                  <Line 
-                    type="monotone" 
-                    dataKey="value" 
-                    stroke="#a855f7" 
+                <LineChart data={liveNetWorth.trend}>
+                  <Line
+                    type="monotone"
+                    dataKey="value"
+                    stroke="#a855f7"
                     strokeWidth={2}
                     dot={false}
                   />
@@ -169,13 +206,13 @@ export function NetWorthWidget({
             <div>
               <p className="text-xs text-slate-400 mb-1">Assets</p>
               <p className="text-sm font-medium text-green-400">
-                {isHidden ? '••••' : formatCurrency(mockNetWorth.assets.total, 'PKR')}
+                {isHidden ? '••••' : formatCurrency(liveNetWorth.assets.total, currency)}
               </p>
             </div>
             <div>
               <p className="text-xs text-slate-400 mb-1">Liabilities</p>
               <p className="text-sm font-medium text-red-400">
-                {isHidden ? '••••' : formatCurrency(mockNetWorth.liabilities.total, 'PKR')}
+                {isHidden ? '••••' : formatCurrency(liveNetWorth.liabilities.total, currency)}
               </p>
             </div>
           </div>
@@ -183,7 +220,10 @@ export function NetWorthWidget({
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => setShowDetails(!showDetails)}
+            onClick={() => {
+              setShowDetails(!showDetails);
+              nav?.('reports');
+            }}
             className="w-full mt-3 text-purple-400 hover:text-purple-300 hover:bg-purple-500/10"
           >
             View Details
@@ -194,7 +234,6 @@ export function NetWorthWidget({
     );
   }
 
-  // Detailed variant - full breakdown
   return (
     <Card className={`bg-gradient-to-br from-purple-950/20 to-pink-950/20 border-purple-900/50 ${className}`}>
       <CardHeader>
@@ -205,7 +244,7 @@ export function NetWorthWidget({
             </div>
             <div>
               <CardTitle className="text-white">Net Worth</CardTitle>
-              <p className="text-sm text-slate-400">Current financial position</p>
+              <p className="text-sm text-slate-400">Live financial position ({currency})</p>
             </div>
           </div>
           <button
@@ -221,16 +260,15 @@ export function NetWorthWidget({
         </div>
       </CardHeader>
       <CardContent className="space-y-6">
-        {/* Main Net Worth */}
         <div className="text-center p-6 bg-slate-950 rounded-lg border border-slate-800">
           {isHidden ? (
             <div className="text-4xl font-bold text-white mb-2">••••••••••</div>
           ) : (
             <div className="text-4xl font-bold text-white mb-2">
-              {formatCurrency(mockNetWorth.current, 'PKR')}
+              {formatCurrency(liveNetWorth.current, currency)}
             </div>
           )}
-          
+
           <div className="flex items-center justify-center gap-2 mb-1">
             {isPositive ? (
               <TrendingUp className="size-5 text-green-400" />
@@ -238,52 +276,50 @@ export function NetWorthWidget({
               <TrendingDown className="size-5 text-red-400" />
             )}
             <span className={`text-lg font-medium ${isPositive ? 'text-green-400' : 'text-red-400'}`}>
-              {isPositive ? '+' : ''}{formatCurrency(Math.abs(mockNetWorth.change), 'PKR')}
+              {isPositive ? '+' : '-'}{formatCurrency(Math.abs(liveNetWorth.change), currency)}
             </span>
             <Badge className={
-              isPositive 
+              isPositive
                 ? 'bg-green-500/20 text-green-400 border-green-500/30'
                 : 'bg-red-500/20 text-red-400 border-red-500/30'
             }>
-              {isPositive ? '+' : ''}{percentChange}%
+              {isPositive ? '+' : '-'}{percentChange}%
             </Badge>
           </div>
-          <p className="text-sm text-slate-400">vs last month</p>
+          <p className="text-sm text-slate-400">net movement this period</p>
         </div>
 
-        {/* Trend Chart */}
-        {showTrend && !isHidden && (
+        {showTrend && !isHidden && liveNetWorth.trend.length > 1 && (
           <div>
-            <h4 className="text-sm font-medium text-white mb-3">6-Month Trend</h4>
+            <h4 className="text-sm font-medium text-white mb-3">Recent Trend</h4>
             <ResponsiveContainer width="100%" height={150}>
-              <LineChart data={mockNetWorth.trend}>
-                <Line 
-                  type="monotone" 
-                  dataKey="value" 
-                  stroke="#a855f7" 
+              <LineChart data={liveNetWorth.trend}>
+                <Line
+                  type="monotone"
+                  dataKey="value"
+                  stroke="#a855f7"
                   strokeWidth={3}
                   dot={{ fill: '#a855f7', r: 4 }}
                 />
               </LineChart>
             </ResponsiveContainer>
             <div className="flex justify-between text-xs text-slate-400 mt-2">
-              {mockNetWorth.trend.map((item, idx) => (
+              {liveNetWorth.trend.map((item, idx) => (
                 <span key={idx}>{item.month}</span>
               ))}
             </div>
           </div>
         )}
 
-        {/* Assets Breakdown */}
         <div>
           <div className="flex items-center justify-between mb-3">
             <h4 className="text-sm font-medium text-white">Assets</h4>
             <span className="text-lg font-bold text-green-400">
-              {isHidden ? '••••••' : formatCurrency(mockNetWorth.assets.total, 'PKR')}
+              {isHidden ? '••••••' : formatCurrency(liveNetWorth.assets.total, currency)}
             </span>
           </div>
           <div className="space-y-2">
-            {mockNetWorth.assets.breakdown.map((asset, idx) => {
+            {liveNetWorth.assets.breakdown.map((asset, idx) => {
               const Icon = asset.icon;
               return (
                 <div key={idx} className="flex items-center justify-between p-3 bg-slate-950 rounded-lg">
@@ -294,7 +330,7 @@ export function NetWorthWidget({
                     <span className="text-sm text-slate-300">{asset.name}</span>
                   </div>
                   <span className="text-sm font-medium text-white">
-                    {isHidden ? '••••' : formatCurrency(asset.amount, 'PKR')}
+                    {isHidden ? '••••' : formatCurrency(asset.amount, currency)}
                   </span>
                 </div>
               );
@@ -302,16 +338,15 @@ export function NetWorthWidget({
           </div>
         </div>
 
-        {/* Liabilities Breakdown */}
         <div>
           <div className="flex items-center justify-between mb-3">
             <h4 className="text-sm font-medium text-white">Liabilities</h4>
             <span className="text-lg font-bold text-red-400">
-              {isHidden ? '••••••' : formatCurrency(mockNetWorth.liabilities.total, 'PKR')}
+              {isHidden ? '••••••' : formatCurrency(liveNetWorth.liabilities.total, currency)}
             </span>
           </div>
           <div className="space-y-2">
-            {mockNetWorth.liabilities.breakdown.map((liability, idx) => {
+            {liveNetWorth.liabilities.breakdown.map((liability, idx) => {
               const Icon = liability.icon;
               return (
                 <div key={idx} className="flex items-center justify-between p-3 bg-slate-950 rounded-lg">
@@ -322,7 +357,7 @@ export function NetWorthWidget({
                     <span className="text-sm text-slate-300">{liability.name}</span>
                   </div>
                   <span className="text-sm font-medium text-white">
-                    {isHidden ? '••••' : formatCurrency(liability.amount, 'PKR')}
+                    {isHidden ? '••••' : formatCurrency(liability.amount, currency)}
                   </span>
                 </div>
               );
@@ -330,13 +365,22 @@ export function NetWorthWidget({
           </div>
         </div>
 
-        {/* Quick Actions */}
         <div className="grid grid-cols-2 gap-2 pt-4 border-t border-purple-900/30">
-          <Button variant="outline" size="sm" className="border-slate-700 hover:bg-slate-800">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => nav?.('assets')}
+            className="border-slate-700 hover:bg-slate-800"
+          >
             <Zap className="size-4 mr-2" />
             Update Assets
           </Button>
-          <Button variant="outline" size="sm" className="border-slate-700 hover:bg-slate-800">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => nav?.('loans')}
+            className="border-slate-700 hover:bg-slate-800"
+          >
             <Building2 className="size-4 mr-2" />
             Manage Loans
           </Button>

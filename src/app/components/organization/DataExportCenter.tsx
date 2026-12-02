@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../ui/card';
 import { Button } from '../ui/button';
 import { Badge } from '../ui/badge';
@@ -42,8 +42,8 @@ export function DataExportCenter() {
       description: 'All income and expense entries',
       icon: FileText,
       enabled: true,
-      estimatedSize: '2.5 MB',
-      itemCount: '1,247 transactions',
+      estimatedSize: 'Live',
+      itemCount: 'Loading...',
     },
     {
       id: 'accounts',
@@ -51,8 +51,8 @@ export function DataExportCenter() {
       description: 'Bank accounts, cash, and balances',
       icon: Database,
       enabled: true,
-      estimatedSize: '150 KB',
-      itemCount: '12 accounts',
+      estimatedSize: 'Live',
+      itemCount: 'Loading...',
     },
     {
       id: 'rules',
@@ -60,8 +60,8 @@ export function DataExportCenter() {
       description: 'Auto-classification and learning rules',
       icon: Shield,
       enabled: true,
-      estimatedSize: '300 KB',
-      itemCount: '89 rules',
+      estimatedSize: 'Live',
+      itemCount: 'Loading...',
     },
     {
       id: 'team',
@@ -69,8 +69,8 @@ export function DataExportCenter() {
       description: 'Users, roles, and permissions',
       icon: Users,
       enabled: true,
-      estimatedSize: '50 KB',
-      itemCount: '8 members',
+      estimatedSize: 'Live',
+      itemCount: 'Loading...',
     },
     {
       id: 'audit',
@@ -78,25 +78,54 @@ export function DataExportCenter() {
       description: 'Complete activity history',
       icon: Clock,
       enabled: false,
-      estimatedSize: '800 KB',
-      itemCount: '450 entries',
+      estimatedSize: 'Live',
+      itemCount: 'Loading...',
     },
     {
       id: 'settings',
       name: 'Settings & Configuration',
-      description: 'Organization preferences and setup',
+      description: 'Organization preferences and categories',
       icon: Settings,
       enabled: true,
-      estimatedSize: '100 KB',
+      estimatedSize: 'Live',
       itemCount: '1 configuration',
     },
   ]);
 
   const [exportFormat, setExportFormat] = useState<'csv' | 'json' | 'excel'>('csv');
   const [includeAttachments, setIncludeAttachments] = useState(false);
-  const [dateFrom, setDateFrom] = useState('2024-01-01');
-  const [dateTo, setDateTo] = useState('2025-12-31');
+  const [dateFrom, setDateFrom] = useState(`${new Date().getFullYear()}-01-01`);
+  const [dateTo, setDateTo] = useState(new Date().toISOString().slice(0, 10));
   const [showExitDialog, setShowExitDialog] = useState(false);
+
+  // Load real live record counts for each exportable module
+  useEffect(() => {
+    if (!svc.orgId) return;
+    let active = true;
+    void Promise.all([
+      svc.transactions.getAll({ pageSize: 1 }).catch(() => null),
+      svc.accounts.getBankAccounts().catch(() => null),
+      svc.classification.getRules(true).catch(() => null),
+      svc.org.getMembers().catch(() => null),
+    ]).then(([txRes, accRes, rulesRes, memRes]) => {
+      if (!active) return;
+      const txTotal = (txRes as any)?.data?.total ?? (txRes as any)?.data?.items?.length ?? 0;
+      const accTotal = Array.isArray((accRes as any)?.data) ? (accRes as any).data.length : 0;
+      const ruleTotal = Array.isArray((rulesRes as any)?.data) ? (rulesRes as any).data.length : 0;
+      const memTotal = Array.isArray((memRes as any)?.data) ? (memRes as any).data.length : 0;
+      setExportOptions((prev) =>
+        prev.map((opt) => {
+          if (opt.id === 'transactions') return { ...opt, itemCount: `${txTotal} transactions`, estimatedSize: `${Math.max(5, Math.round(txTotal * 0.4))} KB` };
+          if (opt.id === 'accounts') return { ...opt, itemCount: `${accTotal} accounts`, estimatedSize: `${Math.max(2, accTotal * 2)} KB` };
+          if (opt.id === 'rules') return { ...opt, itemCount: `${ruleTotal} rules`, estimatedSize: `${Math.max(2, ruleTotal * 1)} KB` };
+          if (opt.id === 'team') return { ...opt, itemCount: `${memTotal} members`, estimatedSize: `${Math.max(2, memTotal * 1)} KB` };
+          if (opt.id === 'audit') return { ...opt, itemCount: 'On-demand', estimatedSize: 'Variable' };
+          return opt;
+        })
+      );
+    });
+    return () => { active = false; };
+  }, [svc.orgId]);
 
   const toggleOption = (id: string) => {
     setExportOptions(exportOptions.map(opt => 
@@ -136,14 +165,28 @@ export function DataExportCenter() {
       };
 
       let txList: any[] = [];
+      let accList: any[] = [];
+      let ruleList: any[] = [];
+      let memberList: any[] = [];
       if (enabledOptions.some(o => o.id === 'transactions')) {
-        const txRes = await svc.transactions.getAll({ pageSize: 1000 });
+        const txRes = await svc.transactions.getAll({ pageSize: 1000, dateFrom, dateTo });
         txList = txRes.success && txRes.data?.items ? txRes.data.items : [];
         exportData.transactions = txList;
       }
       if (enabledOptions.some(o => o.id === 'accounts')) {
         const accRes = await svc.accounts.getBankAccounts();
-        exportData.accounts = accRes.success && accRes.data ? accRes.data : [];
+        accList = accRes.success && accRes.data ? accRes.data : [];
+        exportData.accounts = accList;
+      }
+      if (enabledOptions.some(o => o.id === 'rules')) {
+        const rulesRes = await svc.classification.getRules(true);
+        ruleList = rulesRes.success && Array.isArray(rulesRes.data) ? rulesRes.data : [];
+        exportData.rules = ruleList;
+      }
+      if (enabledOptions.some(o => o.id === 'team')) {
+        const memRes = await svc.org.getMembers();
+        memberList = memRes.success && Array.isArray(memRes.data) ? memRes.data : [];
+        exportData.team = memberList;
       }
       if (enabledOptions.some(o => o.id === 'settings')) {
         const catRes = await svc.categories.getAll();
@@ -151,14 +194,17 @@ export function DataExportCenter() {
       }
 
       let blob: Blob;
-      let filename = `finance-os-export-${Date.now()}`;
+      let filename = `finance-os-export-${dateFrom}-to-${dateTo}`;
       if (exportFormat === 'json') {
         blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
         filename += '.json';
       } else {
         const lines = [
           'Module,RecordId,Title,Amount,Date,Status',
-          ...txList.map(t => `Transaction,${t.id},"${(t.description || t.narration || '').replace(/"/g, '""')}",${t.amount},${t.date},${t.status}`),
+          ...txList.map(t => `Transaction,${t.id},"${String(t.description || t.narration || '').replace(/"/g, '""')}",${t.amount},${t.date},${t.status}`),
+          ...accList.map(a => `Account,${a.id},"${String(a.name || a.bankName || '').replace(/"/g, '""')}",${a.balance ?? 0},${dateTo},${a.currency || ''}`),
+          ...ruleList.map(r => `Rule,${r.id},"${String(r.pattern || r.name || '').replace(/"/g, '""')}",0,${dateTo},${r.status || 'active'}`),
+          ...memberList.map(m => `Member,${m.userId || m.id},"${String(m.name || m.email || '').replace(/"/g, '""')}",0,${dateTo},${m.role || ''}`),
         ];
         blob = new Blob([lines.join('\n')], { type: 'text/csv' });
         filename += '.csv';

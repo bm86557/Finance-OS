@@ -401,10 +401,18 @@ export function createClassificationRouter(): Router {
       void recordRuleMatchUsage(sb, orgId, [ruleResult.matchedRuleId]);
     }
 
-    // 2. AI-first priority: when useAI !== false, always consult AI grounded with org rules,
-    // human corrections, and departments so AI accurately determines business vs personal world
-    // and commercial intent. Return deterministic rules directly only when useAI === false.
-    if (useAI === false) {
+    // 2. Deterministic Rule-First Priority (§11):
+    // When useAI === false OR a confirmed org rule matches above the tenant's auto-approve threshold,
+    // return the deterministic rule directly without letting the LLM override approved business rules.
+    const ruleAutoApproveThreshold = Number((tenantPolicy as any)?.autoApproveThreshold ?? (tenantPolicy as any)?.auto_approve_threshold ?? 0.85);
+    const hasHighConfidenceDeterministicRule = Boolean(
+      ruleResult.matchedRuleId &&
+      ruleResult.categoryId &&
+      Number(ruleResult.confidence ?? 0) >= ruleAutoApproveThreshold &&
+      !(Array.isArray(ruleResult.riskFlags) && ruleResult.riskFlags.length > 0)
+    );
+
+    if (useAI === false || hasHighConfidenceDeterministicRule) {
       let finalCatId = ruleResult.categoryId;
       let finalCatName = ruleResult.categoryName;
       let proposedNewCategory = ruleResult.proposedNewCategory || null;
@@ -524,7 +532,7 @@ export function createClassificationRouter(): Router {
 
         const confidenceBand =
           aiResult.confidence >= tenantPolicy.highThreshold ? 'high' :
-          aiResult.confidence >= tenantPolicy.mediumThreshold ? 'medium' : 'low';
+            aiResult.confidence >= tenantPolicy.mediumThreshold ? 'medium' : 'low';
 
         const placement =
           proposedNewCategory || riskFlags.length > 0 || confidenceBand === 'low'
@@ -743,14 +751,14 @@ export function createClassificationRouter(): Router {
 
             const confidenceBand =
               item.confidence >= tenantPolicy.highThreshold ? 'high' :
-              item.confidence >= tenantPolicy.mediumThreshold ? 'medium' : 'low';
+                item.confidence >= tenantPolicy.mediumThreshold ? 'medium' : 'low';
 
             const placement =
               proposedNewCategory
                 ? 'bulk_review'
                 : (riskFlags.length > 0 || confidenceBand === 'low'
-                    ? 'manual_review'
-                    : (confidenceBand === 'high' && tenantPolicy.allowsAutoApproval ? 'auto_approved' : 'bulk_review'));
+                  ? 'manual_review'
+                  : (confidenceBand === 'high' && tenantPolicy.allowsAutoApproval ? 'auto_approved' : 'bulk_review'));
 
             const aiAlts = (item.alternatives || []).map(alt => {
               const altCat = findExactOrCloseCategory(alt.categoryName, categories, txn.type);
@@ -779,10 +787,10 @@ export function createClassificationRouter(): Router {
             const orgDepts = learningContext.departments || [];
             const matchedDept = item.suggestedDepartment
               ? orgDepts.find(
-                  d =>
-                    d.name.toLowerCase() === item.suggestedDepartment!.toLowerCase() ||
-                    d.name.toLowerCase().includes(item.suggestedDepartment!.toLowerCase())
-                )
+                d =>
+                  d.name.toLowerCase() === item.suggestedDepartment!.toLowerCase() ||
+                  d.name.toLowerCase().includes(item.suggestedDepartment!.toLowerCase())
+              )
               : undefined;
             const suggestedDeptId = matchedDept?.id || ruleRes.suggestedDepartmentId || (await inferDepartment(orgId, txn.narration, categoryName));
 
@@ -1163,7 +1171,7 @@ export function createClassificationRouter(): Router {
         entityId: orgId,
         description: `Updated tenant classification policy (v${updated.policyVersion})`,
         afterState: updated as unknown as Record<string, unknown>,
-      }).catch(() => {});
+      }).catch(() => { });
       return ok(res, updated, 'Classification policy updated');
     } catch (err: any) {
       return fail(res, 400, err?.message || 'Failed to update classification policy');
@@ -1229,7 +1237,7 @@ export function createClassificationRouter(): Router {
         entityId: String(resUpsert.ruleId || pattern),
         description: `Created classification rule "${resUpsert.pattern}" -> ${categoryId} (${world})`,
         afterState: { ruleId: resUpsert.ruleId, pattern: resUpsert.pattern, categoryId, world, version: resUpsert.version || 1 },
-      }).catch(() => {});
+      }).catch(() => { });
 
       return created(res, {
         id: resUpsert.ruleId || `rule-${Date.now()}`,
@@ -1270,8 +1278,8 @@ export function createClassificationRouter(): Router {
         updates.world === 'personal' || updates.scope?.world === 'personal'
           ? 'personal'
           : (updates.world === 'business' || updates.scope?.world === 'business'
-              ? 'business'
-              : (existing.world_scope === 'personal' ? 'personal' : 'business'));
+            ? 'business'
+            : (existing.world_scope === 'personal' ? 'personal' : 'business'));
 
       const nextVersion = Number(existing.version || 1) + 1;
       const nowIso = new Date().toISOString();
@@ -1938,7 +1946,7 @@ export function createClassificationRouter(): Router {
         entityId: String(ruleId),
         description: `Set classification rule "${updatedRule.pattern || ruleId}" status to ${status}`,
         afterState: updatedRule,
-      }).catch(() => {});
+      }).catch(() => { });
     } catch (e) {
       console.error('[classification.rules.status] Error updating status:', e);
       return fail(res, 500, 'Failed to update rule status');

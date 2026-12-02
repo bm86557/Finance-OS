@@ -214,8 +214,8 @@ export function createProfitIntelligenceRouter(): Router {
           netProfit,
           periodMonths,
           periodLabel: resolvedPeriod.periodLabel,
-          grossMargin: totalRevenue > 0 ? Math.round((grossProfit / totalRevenue) * 1000) / 10 : 0,
-          netMargin: totalRevenue > 0 ? Math.round((netProfit / totalRevenue) * 1000) / 10 : 0,
+          grossMargin: totalRevenue > 0 ? Math.round((grossProfit / totalRevenue) * 1000) / 10 : null,
+          netMargin: totalRevenue > 0 ? Math.round((netProfit / totalRevenue) * 1000) / 10 : null,
           profitVelocity: {
             velocityAmount,
             dailyVelocity: velocityAmount,
@@ -330,18 +330,19 @@ export function createProfitIntelligenceRouter(): Router {
             toDate,
           });
 
-          const clientMap = new Map<string, { revenue: number; directCost: number; laborCost: number; assignedOverhead: number; projectIds: Set<string> }>();
+          const clientMap = new Map<string, { revenue: number; quotedTotal: number; directCost: number; laborCost: number; assignedOverhead: number; projectIds: Set<string> }>();
 
           for (const p of engineResult.projects) {
             const clientName = p.clientName || p.projectName || 'Unknown Client';
             if (!clientMap.has(clientName)) {
-              clientMap.set(clientName, { revenue: 0, directCost: 0, laborCost: 0, assignedOverhead: 0, projectIds: new Set() });
+              clientMap.set(clientName, { revenue: 0, quotedTotal: 0, directCost: 0, laborCost: 0, assignedOverhead: 0, projectIds: new Set() });
             }
             const cData = clientMap.get(clientName)!;
             cData.projectIds.add(p.projectId);
 
-            const rev = convertCurrency(p.revenue > 0 ? p.revenue : p.quotedAmount, p.currency, orgCurrency);
-            cData.revenue += rev;
+            // §12.5 & §14: Keep recognized client revenue separate from unbilled quotes
+            cData.revenue += convertCurrency(p.revenue || 0, p.currency, orgCurrency);
+            cData.quotedTotal += convertCurrency(p.quotedAmount || 0, p.currency, orgCurrency);
             cData.directCost += convertCurrency(p.initialBaselineCost + p.directCost, p.currency, orgCurrency);
             cData.laborCost += convertCurrency(p.laborCost, p.currency, orgCurrency);
             cData.assignedOverhead += convertCurrency(p.assignedOverhead, p.currency, orgCurrency);
@@ -350,17 +351,18 @@ export function createProfitIntelligenceRouter(): Router {
           const clients = Array.from(clientMap.entries()).map(([clientName, d]) => {
             const totalCost = d.directCost + d.laborCost + d.assignedOverhead;
             const profit = d.revenue - totalCost;
-            const margin = d.revenue > 0 ? (profit / d.revenue) * 100 : 0;
+            const margin = d.revenue > 0 ? Math.round(((profit / d.revenue) * 100) * 10) / 10 : null;
             return {
               clientName,
               revenue: Math.round(d.revenue * 100) / 100,
+              quotedTotal: Math.round(d.quotedTotal * 100) / 100,
               directCost: Math.round(d.directCost * 100) / 100,
               laborCost: Math.round(d.laborCost * 100) / 100,
               assignedOverhead: Math.round(d.assignedOverhead * 100) / 100,
               cost: Math.round(totalCost * 100) / 100,
               profit: Math.round(profit * 100) / 100,
               operatingProfit: Math.round(profit * 100) / 100,
-              margin: Math.round(margin * 10) / 10,
+              margin,
               projects: d.projectIds.size,
             };
           }).sort((a, b) => b.revenue - a.revenue);
@@ -616,7 +618,7 @@ export function createProfitIntelligenceRouter(): Router {
   r.post('/space-allocations', requirePermission('finance:write_transactions'), handleSpaceAllocationsUpdate);
 
   // GET /worker-labor-costs - Worker loaded labor cost & fixed 160h/month schedule capacity (§12.1)
-  r.get('/worker-labor-costs', async (req: Request, res: Response) => {
+  r.get('/worker-labor-costs', requirePermission('payroll:read_confidential'), async (req: Request, res: Response) => {
     const orgId = getOrgId(req);
     const sb = getSupabaseAdminClient();
     if (!sb) return fail(res, 503, 'Database unavailable');

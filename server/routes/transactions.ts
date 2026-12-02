@@ -901,7 +901,10 @@ export function createTransactionsRouter(): Router {
       date = new Date().toISOString().split('T')[0],
       description = 'Account Transfer',
       transferType = 'bank_to_bank',
+      idempotencyKey: bodyIdempotencyKey,
     } = req.body;
+    const rawIdemKey = bodyIdempotencyKey || (req.headers['idempotency-key'] as string | undefined);
+    const idempotencyKey = rawIdemKey ? String(rawIdemKey).trim() : '';
 
     const numAmount = Number(amount);
     if (!fromBankAccountId || !toBankAccountId || !numAmount || numAmount <= 0) {
@@ -913,6 +916,22 @@ export function createTransactionsRouter(): Router {
 
     const sb = getSupabaseAdminClient();
     if (sb) {
+      // Idempotency guard for transfers (§8, §33 #7)
+      if (idempotencyKey) {
+        const { data: existingOut } = await sb
+          .from('transactions')
+          .select('id, transfer_group_id')
+          .eq('organization_id', orgId)
+          .eq('idempotency_key', `${idempotencyKey}:out`)
+          .maybeSingle();
+        if (existingOut) {
+          return ok(
+            res,
+            { transferGroupId: existingOut.transfer_group_id, outflowTransactionId: existingOut.id, deduplicated: true },
+            'Transfer already processed (idempotent replay)',
+          );
+        }
+      }
       // Period lock guard (§8, §33 #5)
       if (date && (await isPeriodLocked(sb, orgId, date))) {
         return fail(res, 400, `PERIOD_CLOSED: Cannot post transfer to locked accounting period (${date}).`);
@@ -951,6 +970,7 @@ export function createTransactionsRouter(): Router {
     };
     (outflowTxn as any).isTransfer = true;
     (outflowTxn as any).transferGroupId = transferGroupId;
+    if (idempotencyKey) (outflowTxn as any).idempotencyKey = `${idempotencyKey}:out`;
 
     // 2. Inflow leg (credit to destination account)
     const inflowTxn: Transaction = {
@@ -1119,10 +1139,23 @@ export function createTransactionsRouter(): Router {
     if (sb) {
       const { data: existingTxn } = await sb
         .from('transactions')
-        .select('bank_account_id')
+        .select('id, bank_account_id, status, date, world_scope, owner_user_id')
         .eq('id', txnId)
         .eq('organization_id', orgId)
         .maybeSingle();
+
+      if (!existingTxn) {
+        return notFound(res, 'Transaction not found');
+      }
+      if (!canAccessTransactionWorld(req, existingTxn)) {
+        return fail(res, 403, 'Access denied to reverse this personal-world transaction');
+      }
+      if (String(existingTxn.status || '').toLowerCase() === 'reversed') {
+        return fail(res, 409, 'Transaction has already been reversed');
+      }
+      if (existingTxn.date && (await isPeriodLocked(sb, orgId, String(existingTxn.date).slice(0, 10)))) {
+        return fail(res, 400, `PERIOD_CLOSED: Cannot reverse transaction in a locked accounting period (${String(existingTxn.date).slice(0, 10)}).`);
+      }
 
       const reversal = await reverseTransactionJournal(sb, String(txnId), orgId, reason, req.authUser?.id);
       if (!reversal.success) {

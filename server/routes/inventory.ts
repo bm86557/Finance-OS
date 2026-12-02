@@ -260,7 +260,7 @@ export function createInventoryRouter(): Router {
     // IDEMPOTENCY: Check for duplicate submission
     const idempotencyKey = (data as any).idempotencyKey || req.headers['idempotency-key'] as string;
     if (!idempotencyKey) {
-      return fail(res, 'Idempotency key required. Provide idempotencyKey in body or Idempotency-Key header.', 400);
+      return fail(res, 400, 'Idempotency key required. Provide idempotencyKey in body or Idempotency-Key header.');
     }
 
     try {
@@ -275,7 +275,7 @@ export function createInventoryRouter(): Router {
           .single();
 
         if (existingTxn) {
-          return fail(res, 'Transaction already recorded with this idempotency key', 409);
+          return fail(res, 409, 'Transaction already recorded with this idempotency key');
         }
 
         // Get inventory item from Supabase
@@ -292,13 +292,13 @@ export function createInventoryRouter(): Router {
 
         // VALIDATION: Ensure required fields & movement sign conventions (§15)
         if (!data.type || !['purchase', 'sale', 'adjustment', 'transfer', 'write_off'].includes(data.type)) {
-          return fail(res, 'Invalid transaction type', 400);
+          return fail(res, 400, 'Invalid transaction type');
         }
         if (data.quantity === 0) {
-          return fail(res, 'Quantity cannot be zero', 400);
+          return fail(res, 400, 'Quantity cannot be zero');
         }
         if (data.type === 'purchase' && data.quantity < 0) {
-          return fail(res, 'Purchase quantity must be positive', 400);
+          return fail(res, 400, 'Purchase quantity must be positive');
         }
         if ((data.type === 'sale' || data.type === 'write_off') && data.quantity > 0) {
           data.quantity = -Math.abs(data.quantity);
@@ -308,7 +308,7 @@ export function createInventoryRouter(): Router {
         const policy = item.negative_stock_policy || 'disallow';
         const newStock = item.current_stock + data.quantity;
         if (newStock < 0 && policy === 'disallow') {
-          return fail(res, `Insufficient stock for ${item.name} (SKU: ${item.sku}). Available: ${item.current_stock}, Requested: ${Math.abs(data.quantity)}`, 400);
+          return fail(res, 400, `Insufficient stock for ${item.name} (SKU: ${item.sku}). Available: ${item.current_stock}, Requested: ${Math.abs(data.quantity)}`);
         }
 
         // VALIDATION: Verify bank account if provided
@@ -321,7 +321,7 @@ export function createInventoryRouter(): Router {
             .single();
 
           if (bankError || !bankAccount) {
-            return fail(res, 'Bank account not found in this organization', 400);
+            return fail(res, 400, 'Bank account not found in this organization');
           }
         }
 
@@ -460,7 +460,7 @@ export function createInventoryRouter(): Router {
 
         if (txnError || !newTxn) {
           console.error('[inventory] Failed to create inventory transaction:', txnError);
-          return fail(res, 'Failed to create inventory transaction: ' + txnError?.message, 500);
+          return fail(res, 500, 'Failed to create inventory transaction: ' + txnError?.message);
         }
 
         // Update inventory item stock and cost
@@ -614,13 +614,13 @@ export function createInventoryRouter(): Router {
               entryPrefix: 'INVA',
               lines: isSurplus
                 ? [
-                    { accountId: invAssetGlId, debit: totalCost, credit: 0, description: `Inventory surplus - ${item.name}` },
-                    { accountId: adjOffsetGlId, debit: 0, credit: totalCost, description: `Inventory adjustment gain - ${item.name}` },
-                  ]
+                  { accountId: invAssetGlId, debit: totalCost, credit: 0, description: `Inventory surplus - ${item.name}` },
+                  { accountId: adjOffsetGlId, debit: 0, credit: totalCost, description: `Inventory adjustment gain - ${item.name}` },
+                ]
                 : [
-                    { accountId: adjOffsetGlId, debit: totalCost, credit: 0, description: `Inventory shrinkage - ${item.name}` },
-                    { accountId: invAssetGlId, debit: 0, credit: totalCost, description: `Inventory reduced - ${item.name}` },
-                  ],
+                  { accountId: adjOffsetGlId, debit: totalCost, credit: 0, description: `Inventory shrinkage - ${item.name}` },
+                  { accountId: invAssetGlId, debit: 0, credit: totalCost, description: `Inventory reduced - ${item.name}` },
+                ],
             });
             if (!adjJe.success) console.warn('[inventory] Adjustment journal warning:', adjJe.error);
           }
@@ -700,7 +700,7 @@ export function createInventoryRouter(): Router {
           entityId: String(newTxn.id),
           description: `Recorded inventory ${data.type} for ${item.name} (qty: ${data.quantity}, cost: ${totalCost})`,
           afterState: newTxn,
-        }).catch(() => {});
+        }).catch(() => { });
 
         return created(res, newTxn, 'Transaction recorded');
 
@@ -709,7 +709,7 @@ export function createInventoryRouter(): Router {
       }
     } catch (error) {
       console.error('[inventory] Error in POST /transactions:', error);
-      return fail(res, 'Internal server error: ' + (error as Error).message, 500);
+      return fail(res, 500, 'Internal server error: ' + (error as Error).message);
     }
   });
 
@@ -890,7 +890,7 @@ export function createInventoryRouter(): Router {
           entityId: String(newItem.id),
           description: `Created inventory item ${newItem.name} (SKU: ${newItem.sku})`,
           afterState: newItem,
-        }).catch(() => {});
+        }).catch(() => { });
 
         return created(res, mapDbToDomainItem(newItem), 'Inventory item created');
 
@@ -953,7 +953,7 @@ export function createInventoryRouter(): Router {
       entityId: id,
       description: `Updated inventory item ${data.name} (SKU: ${data.sku})`,
       afterState: data,
-    }).catch(() => {});
+    }).catch(() => { });
 
     return ok(res, mapDbToDomainItem(data));
   });
@@ -981,7 +981,7 @@ export function createInventoryRouter(): Router {
       entityType: 'inventory_item',
       entityId: id,
       description: `Deactivated inventory item ${data.name} (SKU: ${data.sku})`,
-    }).catch(() => {});
+    }).catch(() => { });
 
     return ok(res, { id }, 'Item deactivated');
   });

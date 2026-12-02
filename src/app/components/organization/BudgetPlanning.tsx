@@ -507,6 +507,36 @@ export function BudgetPlanning() {
     setRefreshingId(null);
   };
 
+  const handleApproveBudget = async (budgetId: string) => {
+    try {
+      const { apiPostJson } = await import('@/lib/apiClient');
+      const res = await apiPostJson<Record<string, never>, any>(`/organizations/${encodeURIComponent(svc.orgId)}/budgets/${encodeURIComponent(budgetId)}/approve`, {});
+      if (res.success) {
+        toast.success('Budget approved');
+        await refetchBudgets();
+      } else {
+        toast.error(res.error || 'Failed to approve budget');
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to approve budget');
+    }
+  };
+
+  const handleLockBudget = async (budgetId: string) => {
+    try {
+      const { apiPostJson } = await import('@/lib/apiClient');
+      const res = await apiPostJson<Record<string, never>, any>(`/organizations/${encodeURIComponent(svc.orgId)}/budgets/${encodeURIComponent(budgetId)}/lock`, {});
+      if (res.success) {
+        toast.success('Budget locked');
+        await refetchBudgets();
+      } else {
+        toast.error(res.error || 'Failed to lock budget');
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to lock budget');
+    }
+  };
+
   const handleRollForward = async (budget: Budget) => {
     const res = await svc.budgets.rollForward(budget.id);
     if (!res.success) {
@@ -1050,6 +1080,33 @@ export function BudgetPlanning() {
                           >
                             Roll Forward
                           </motion.button>
+                        )}
+                        {((budget as any).lifecycleStatus === 'draft' || !(budget as any).lifecycleStatus) && (
+                          <motion.button
+                            whileHover={{ scale: 1.05 }}
+                            whileTap={{ scale: 0.95 }}
+                            className="px-2 py-1 rounded-lg text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 border border-emerald-500/30"
+                            onClick={() => handleApproveBudget(budget.id)}
+                            title="Approve budget (§15)"
+                          >
+                            Approve
+                          </motion.button>
+                        )}
+                        {(budget as any).lifecycleStatus === 'approved' && (
+                          <motion.button
+                            whileHover={{ scale: 1.05 }}
+                            whileTap={{ scale: 0.95 }}
+                            className="px-2 py-1 rounded-lg text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 border border-amber-500/30"
+                            onClick={() => handleLockBudget(budget.id)}
+                            title="Lock approved budget (§15)"
+                          >
+                            Lock
+                          </motion.button>
+                        )}
+                        {(budget as any).lifecycleStatus === 'locked' && (
+                          <span className="px-2 py-1 rounded-lg text-[11px] font-medium text-slate-300 bg-slate-800 border border-slate-700">
+                            Locked
+                          </span>
                         )}
                         <motion.button
                           whileHover={{ scale: 1.1 }}

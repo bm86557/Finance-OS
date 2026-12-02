@@ -24,7 +24,7 @@ import {
   normalizePeriodKey,
   extractPeriodFromTxn,
 } from '../lib/aiPayrollDetector.js';
-import { canViewConfidentialPayroll, canWriteFinance } from '../middleware/auth.js';
+import { canViewConfidentialPayroll, canWriteFinance, requirePermission } from '../middleware/auth.js';
 import { env } from '../config/env.js';
 import { createEmployeeAIAssistantRouter } from './employeeAIAssistant.js';
 import {
@@ -962,6 +962,15 @@ export function createEmployeeMeRouter(): Router {
         isApprove ? 'approved' : 'rejected',
         reason ? String(reason).trim() : undefined,
       );
+      void logAuditEvent(req, {
+        organizationId: orgId,
+        action: isApprove ? 'expense_approved' : 'expense_rejected',
+        entityType: 'expense',
+        entityId: String(exp.id),
+        description: `${isApprove ? 'Approved' : 'Rejected'} expense claim ${exp.id} (${exp.amount} ${exp.currency || ''})`,
+        beforeState: { status: exp.status },
+        afterState: { status: newStatus, reason: trimmedReason || null },
+      });
 
       return ok(res, mapDbExpenseToDomain(updated), isApprove ? 'Expense claim approved' : 'Expense claim rejected');
     } catch (err: any) {
@@ -973,8 +982,9 @@ export function createEmployeeMeRouter(): Router {
   /**
    * POST /organizations/:organizationId/me/expenses/:id/settle
    * Mark approved expense claim as reimbursed and link settlement transaction (F-04 Invariant).
+   * Requires finance:write_transactions (owner/admin/accountant) — employees & viewers blocked (§5, §16).
    */
-  r.post('/expenses/:id/settle', async (req: Request, res: Response) => {
+  r.post('/expenses/:id/settle', requirePermission('finance:write_transactions'), async (req: Request, res: Response) => {
     const orgId = getOrgId(req);
     const { settlementTransactionId } = req.body || {};
 
@@ -1024,6 +1034,15 @@ export function createEmployeeMeRouter(): Router {
       }
 
       await emitEmployeeExpenseNotification(sb, orgId, updated, 'reimbursed');
+      void logAuditEvent(req, {
+        organizationId: orgId,
+        action: 'expense_settled',
+        entityType: 'expense',
+        entityId: String(exp.id),
+        description: `Settled expense claim ${exp.id} (${exp.amount} ${exp.currency || ''}) as reimbursed`,
+        beforeState: { status: exp.status },
+        afterState: { status: 'reimbursed', settlementTransactionId: settlementTransactionId || null },
+      });
 
       return ok(res, mapDbExpenseToDomain(updated), 'Expense claim settled and marked reimbursed');
     } catch (err: any) {
@@ -1053,7 +1072,7 @@ export function createEmployeeMeRouter(): Router {
         entityType: 'employee_payslip',
         entityId: requestedUserId,
         description: `Confidential payroll read of payslips for user ${requestedUserId}`,
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     const sb = getSupabaseAdminClient();
@@ -2902,10 +2921,10 @@ export function createEmployeeMeRouter(): Router {
           payslipReimbPaid > 0
             ? 0
             : round2(
-                matchedExpenses
-                  .filter((e: any) => e.status === 'reimbursed' && !linkedIds.has(String(e.id)))
-                  .reduce((s: number, e: any) => s + Number(e.amount || 0), 0),
-              );
+              matchedExpenses
+                .filter((e: any) => e.status === 'reimbursed' && !linkedIds.has(String(e.id)))
+                .reduce((s: number, e: any) => s + Number(e.amount || 0), 0),
+            );
         const effectiveExpectedReimb = round2(Math.max(expectedReimbursements, ledgerReimbSum));
         const reimbursementPaid = round2(payslipReimbPaid + Math.max(unlinkedReimbursedPaid, ledgerReimbSum));
         const totalPaid = round2(salaryPaid + reimbursementPaid);
@@ -3346,7 +3365,7 @@ export function createEmployeeMeRouter(): Router {
       entityId: issuedPayslips.map(p => p.id).join(','),
       description: `Issued ${issuedPayslips.length} payslip(s) for ${periodClean}${sourceTransactionId ? ` linked to txn ${sourceTransactionId}` : ''}`,
       afterState: { issuedPayslips, sourceTransactionId: sourceTransactionId || null },
-    }).catch(() => {});
+    }).catch(() => { });
 
     created(res, { issuedPayslips }, `Successfully issued ${issuedPayslips.length} payslip(s)`);
   });
@@ -3391,7 +3410,7 @@ export function createEmployeeMeRouter(): Router {
         entityId: result.details.map(d => d.transactionId).join(',') || 'none',
         description: `Auto-detected payroll across ${result.processedTransactions} transactions; issued ${result.autoIssuedCount} payslip(s)`,
         afterState: { autoIssuedCount: result.autoIssuedCount, autoAllocatedAmount: result.autoAllocatedAmount },
-      }).catch(() => {});
+      }).catch(() => { });
 
       ok(res, result, `Auto-detection completed. Issued ${result.autoIssuedCount} payslip(s).`);
     } catch (err: any) {
@@ -3434,7 +3453,7 @@ export function createEmployeeMeRouter(): Router {
         description: `Voided payslip ${payslipId}${reason ? `: ${reason}` : ''}`,
         beforeState: voidRes.beforeState || null,
         afterState: { status: 'voided', reason: reason || 'Voided by payroll administrator' },
-      }).catch(() => {});
+      }).catch(() => { });
 
       ok(res, voidRes, voidRes.message);
     } catch (err: any) {

@@ -22,6 +22,8 @@ export type BillingTierMode = 'auto' | 'free' | 'paid';
 
 // ── Global AI Kill Switch (Super Admin Privacy & Security Control §20) ──────
 let globalAiKillSwitch = false;
+let lastKillSwitchSyncAt = 0;
+const KILL_SWITCH_SYNC_TTL_MS = 5_000;
 
 export function isGlobalAiKillSwitchActive(): boolean {
   return globalAiKillSwitch;
@@ -29,6 +31,7 @@ export function isGlobalAiKillSwitchActive(): boolean {
 
 export async function setGlobalAiKillSwitch(enabled: boolean): Promise<boolean> {
   globalAiKillSwitch = Boolean(enabled);
+  lastKillSwitchSyncAt = Date.now();
   const sb = getSupabaseAdminClient();
   if (sb) {
     try {
@@ -47,7 +50,14 @@ export async function setGlobalAiKillSwitch(enabled: boolean): Promise<boolean> 
   return globalAiKillSwitch;
 }
 
-export async function syncGlobalAiKillSwitchFromDb(): Promise<boolean> {
+export async function syncGlobalAiKillSwitchFromDb(options?: { useCache?: boolean }): Promise<boolean> {
+  if (
+    options?.useCache &&
+    lastKillSwitchSyncAt > 0 &&
+    Date.now() - lastKillSwitchSyncAt < KILL_SWITCH_SYNC_TTL_MS
+  ) {
+    return globalAiKillSwitch;
+  }
   const sb = getSupabaseAdminClient();
   if (sb) {
     try {
@@ -59,11 +69,79 @@ export async function syncGlobalAiKillSwitchFromDb(): Promise<boolean> {
       if (data?.value && typeof data.value.enabled === 'boolean') {
         globalAiKillSwitch = data.value.enabled;
       }
+      lastKillSwitchSyncAt = Date.now();
     } catch {
       // non-blocking
     }
   }
   return globalAiKillSwitch;
+}
+
+// ── Deterministic PII Scrubbing Middleware before External LLM Egress (§20, §33) ──
+function passesLuhnCheck(digits: string): boolean {
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let digit = digits.charCodeAt(i) - 48;
+    if (digit < 0 || digit > 9) return false;
+    if (shouldDouble) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
+/**
+ * Redacts sensitive PII (bank IBANs, national tax IDs / SSNs / CNICs, Luhn-valid
+ * payment card numbers, email addresses, and labeled bank account/routing numbers)
+ * before any prompt leaves Finance OS to an external LLM provider.
+ * Preserves JSON syntax, currency amounts, dates, and business descriptions.
+ */
+export function scrubPiiForLlm(text: string): string {
+  if (!text || typeof text !== 'string') return text;
+
+  let out = text;
+
+  // 1. Bank IBANs (ISO 13616: 2-letter country + 2 check digits + 11..30 alphanumerics)
+  out = out.replace(/\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/g, (match) => {
+    const compact = match.replace(/\s+/g, '');
+    const digitCount = (compact.match(/\d/g) || []).length;
+    if (compact.length >= 15 && compact.length <= 34 && digitCount >= 6) {
+      return '[IBAN_REDACTED]';
+    }
+    return match;
+  });
+
+  // 2. National Tax IDs: US SSN (XXX-XX-XXXX) and Pakistani CNIC (XXXXX-XXXXXXX-X)
+  out = out.replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[TAX_ID_REDACTED]');
+  out = out.replace(/\b\d{5}-\d{7}-\d\b/g, '[TAX_ID_REDACTED]');
+  out = out.replace(
+    /\b((?:ssn|cnic|tax\s*id|tin|ein|ntn)\s*[:#-]?\s*)([A-Z0-9-]{7,18})\b/gi,
+    '$1[TAX_ID_REDACTED]'
+  );
+
+  // 3. Payment card numbers (13–19 digits with optional spaces/hyphens, Luhn-validated)
+  out = out.replace(/\b\d(?:[ -]?\d){12,18}\b/g, (match) => {
+    const digits = match.replace(/[ -]/g, '');
+    if (digits.length >= 13 && digits.length <= 19 && passesLuhnCheck(digits)) {
+      return '[CARD_REDACTED]';
+    }
+    return match;
+  });
+
+  // 4. Email addresses
+  out = out.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[EMAIL_REDACTED]');
+
+  // 5. Labeled bank account / routing numbers (preserves currency amounts & dates)
+  out = out.replace(
+    /\b((?:account|acct|a\/c|routing)\s*(?:no\.?|number|#)?\s*[:#-]?\s*)(\d[\d\s-]{7,20}\d)\b/gi,
+    '$1[ACCOUNT_REDACTED]'
+  );
+
+  return out;
 }
 
 export interface ResolvedAIConfig {
@@ -299,10 +377,10 @@ export function getGatewayRuntimeModels(): GatewayModelState[] {
     let computedStatus: GatewayModelState['status'] = m.circuitOpen
       ? 'tripped'
       : m.status === 'not_configured'
-      ? 'not_configured'
-      : m.priority === 1
-      ? 'online'
-      : 'standby';
+        ? 'not_configured'
+        : m.priority === 1
+          ? 'online'
+          : 'standby';
 
     const resolvedKey = resolveNodeApiKey(m);
     const tierDetection = detectNodeBillingTier(m, resolvedKey);
@@ -346,7 +424,7 @@ export function setGatewayModelCircuit(identifier: string, open: boolean): void 
         .from('platform_ai_gateway_providers')
         .update({ circuit_open: open, updated_at: new Date().toISOString() })
         .or(`provider.eq.${identifier},model_name.eq.${identifier}`)
-    ).catch(() => {});
+    ).catch(() => { });
   }
 }
 
@@ -383,7 +461,7 @@ export function setGatewayPrimaryModel(modelName: string): void {
             await sb.from('platform_ai_gateway_providers').update({ priority: 2, updated_at: new Date().toISOString() }).eq('model_name', prevPrimary.modelName);
           }
         }
-      })()).catch(() => {});
+      })()).catch(() => { });
     }
   }
 }
@@ -623,7 +701,7 @@ export async function syncGatewayProvidersFromDb(): Promise<GatewayModelState[]>
               .from('platform_ai_gateway_providers')
               .update({ model_name: normalizedModelName, updated_at: new Date().toISOString() })
               .eq('id', row.id)
-          ).catch(() => {});
+          ).catch(() => { });
         }
 
         const existing = runtimeGatewayModels.find(
@@ -692,10 +770,10 @@ export async function syncGatewayProvidersFromDb(): Promise<GatewayModelState[]>
           status: Boolean(row.circuit_open)
             ? 'tripped'
             : !hasApiKey
-            ? 'not_configured'
-            : row.priority === 1
-            ? 'online'
-            : 'standby',
+              ? 'not_configured'
+              : row.priority === 1
+                ? 'online'
+                : 'standby',
           baseUrl: row.base_url || existing?.baseUrl || undefined,
           hasApiKey: hasApiKey || Boolean(existing?.hasApiKey),
           keySource: hasApiKey ? keySource : (existing?.keySource || 'none'),
@@ -881,7 +959,7 @@ export async function addGatewayProviderDb(params: {
         if (probe.detectedLimits?.rpm && !params.rateLimitRpm) targetNode.rateLimitRpm = probe.detectedLimits.rpm;
         if (probe.detectedLimits?.tpm && !params.rateLimitTpm) targetNode.rateLimitTpm = probe.detectedLimits.tpm;
       })
-      .catch(() => {});
+      .catch(() => { });
   }
 
   runtimeGatewayModels.sort((a, b) => a.priority - b.priority);
@@ -979,7 +1057,7 @@ export async function updateGatewayProviderDb(
           if (probe.detectedLimits?.rpm && !params.rateLimitRpm) targetNode.rateLimitRpm = probe.detectedLimits.rpm;
           if (probe.detectedLimits?.tpm && !params.rateLimitTpm) targetNode.rateLimitTpm = probe.detectedLimits.tpm;
         })
-        .catch(() => {});
+        .catch(() => { });
     }
     runtimeGatewayModels.sort((a, b) => a.priority - b.priority);
   }
@@ -1458,7 +1536,7 @@ export function markOrgQuotaExhausted(orgId: string, retryAfterSeconds: number =
         org_key_reset_at: new Date(resetTime).toISOString(),
         updated_at: new Date().toISOString(),
       }),
-    ).catch(() => {});
+    ).catch(() => { });
   }
 }
 
@@ -1645,7 +1723,7 @@ export async function testAIConnection(params: {
       recordSuccessfulCall(cleanKey, 'platform');
 
       // 2. Actively verify key tier live
-      await verifyGeminiKeyLive(cleanKey, normalizedModel, 'platform').catch(() => {});
+      await verifyGeminiKeyLive(cleanKey, normalizedModel, 'platform').catch(() => { });
       const resolvedGeminiTier = resolveKeyTier(cleanKey, 'platform');
 
       // 3. Record live telemetry event so dashboard metrics reflect the invocation
@@ -1662,7 +1740,7 @@ export async function testAIConnection(params: {
         costUsd: 0,
         latencyMs,
         status: 'success',
-      }).catch(() => {});
+      }).catch(() => { });
 
       // 4. Update runtime model stats
       const matched = runtimeGatewayModels.find((m) => m.modelName === normalizedModel);
@@ -1773,8 +1851,8 @@ export async function testAIConnection(params: {
       const detectedBadge = isGroqFree
         ? `FREE TIER · Auto-Detected (Groq ${headerTpm ? `${(headerTpm / 1000).toFixed(0)}k TPM` : 'Free Limits'})`
         : isFreeModelOrEndpoint
-        ? `FREE TIER · Auto-Detected${headerRpm ? ` (${headerRpm} RPM)` : ''}`
-        : `PAID TIER · Auto-Detected${headerRpm ? ` (${headerRpm} RPM)` : ' (Commercial Key)'}`;
+          ? `FREE TIER · Auto-Detected${headerRpm ? ` (${headerRpm} RPM)` : ''}`
+          : `PAID TIER · Auto-Detected${headerRpm ? ` (${headerRpm} RPM)` : ' (Commercial Key)'}`;
 
       if (!res.ok) {
         const errorText = await res.text();
@@ -1806,9 +1884,9 @@ export async function testAIConnection(params: {
               const modelsJson: any = await modelsRes.json();
               const availableIds: string[] = Array.isArray(modelsJson?.data)
                 ? modelsJson.data
-                    .map((m: any) => String(m?.id || ''))
-                    .filter((id: string) => id && !id.includes('whisper') && !id.includes('tts') && !id.includes('guard'))
-                    .slice(0, 6)
+                  .map((m: any) => String(m?.id || ''))
+                  .filter((id: string) => id && !id.includes('whisper') && !id.includes('tts') && !id.includes('guard'))
+                  .slice(0, 6)
                 : [];
               if (availableIds.length > 0) {
                 errorMsg += ` Available models for this key: ${availableIds.join(', ')}`;
@@ -2306,7 +2384,12 @@ export async function executeAIChat(
     throw new Error(`Your organization's AI API quota is currently exceeded (resets soon). Please check your provider account.`);
   }
 
-  const { systemPrompt, messages, temperature = 0.4 } = params;
+  const systemPrompt = scrubPiiForLlm(params.systemPrompt);
+  const messages = (params.messages || []).map((m) => ({
+    ...m,
+    content: typeof m.content === 'string' ? scrubPiiForLlm(m.content) : m.content,
+  }));
+  const temperature = params.temperature ?? 0.4;
 
   // ──────────────────────────────────────────────────────────────────────────
   // CASE A: Tenant BYOK Key (MarqNetworks, etc.) - Strictly isolated scope
@@ -2450,6 +2533,7 @@ export async function executeAIChat(
   // ──────────────────────────────────────────────────────────────────────────
   // CASE B: SaaS Platform Shared Key - Universal Cross-Provider Cascade Radar
   // ──────────────────────────────────────────────────────────────────────────
+  await syncGlobalAiKillSwitchFromDb({ useCache: true });
   if (isGlobalAiKillSwitchActive()) {
     throw new Error('Global AI Kill Switch is active. All platform AI inference calls are temporarily halted by the Super Admin.');
   }
@@ -2625,7 +2709,8 @@ export async function executeAIJSON<T>(
     throw new Error(`Your organization's AI API quota is currently exceeded.`);
   }
 
-  const { prompt, temperature = 0.2, maxTokens = 8192, timeoutMs } = params;
+  const { prompt: rawPrompt, temperature = 0.2, maxTokens = 8192, timeoutMs } = params;
+  const prompt = scrubPiiForLlm(rawPrompt);
 
   // ──────────────────────────────────────────────────────────────────────────
   // CASE A: Tenant BYOK Key
@@ -2733,6 +2818,7 @@ export async function executeAIJSON<T>(
   // ──────────────────────────────────────────────────────────────────────────
   // CASE B: SaaS Platform Shared Key - Universal Failover Cascade for JSON
   // ──────────────────────────────────────────────────────────────────────────
+  await syncGlobalAiKillSwitchFromDb({ useCache: true });
   if (isGlobalAiKillSwitchActive()) {
     throw new Error('Global AI Kill Switch is active. All platform AI inference calls are temporarily halted by the Super Admin.');
   }

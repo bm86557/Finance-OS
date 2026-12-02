@@ -329,7 +329,53 @@ export function createInvoicesRouter(): Router {
       return fail(res, 400, 'Payment amount must be greater than 0');
     }
 
+    // Idempotency guard when settlementTransactionId is supplied
+    if (settlementTransactionId) {
+      const { data: existingPay } = await sb
+        .from('invoice_payments')
+        .select('id, amount, payment_date, reference_number')
+        .eq('organization_id', orgId)
+        .eq('settlement_transaction_id', settlementTransactionId)
+        .maybeSingle();
+      if (existingPay) {
+        return ok(res, { payment: existingPay, invoice: inv, deduplicated: true }, 'Payment already recorded');
+      }
+    }
+
     const payId = `pay-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const prevDue = Math.max(0, Number(inv.amount_due ?? (Number(inv.total_amount || 0) - Number(inv.amount_paid || 0))));
+    const arApplied = Math.min(payAmt, prevDue);
+    const overpayment = Math.max(0, Math.round((payAmt - arApplied) * 100) / 100);
+
+    // §8 L356-361 & §33 #3: Post balanced settlement journal (Dr Bank/Cash / Cr Accounts Receivable [+ Cr Customer Credit])
+    const cashGlId = await resolveGlAccountId(sb, orgId, 'asset', ['cash', 'bank', 'checking', 'operating']);
+    const arGlId = await resolveGlAccountId(sb, orgId, 'asset', ['receivable', 'accounts_receivable']);
+    const jeLines: Array<{ accountId: string; debit: number; credit: number; description: string }> = [
+      { accountId: cashGlId, debit: payAmt, credit: 0, description: `Invoice payment received (${inv.invoice_number} - ${inv.client_name})` },
+    ];
+    if (arApplied > 0) {
+      jeLines.push({ accountId: arGlId, debit: 0, credit: arApplied, description: `AR settlement (${inv.invoice_number})` });
+    }
+    if (overpayment > 0) {
+      const unearnedGlId = await resolveGlAccountId(sb, orgId, 'liability', ['unearned', 'deferred', 'customer_credit', 'advance']);
+      jeLines.push({ accountId: unearnedGlId, debit: 0, credit: overpayment, description: `Customer credit / overpayment (${inv.invoice_number})` });
+    }
+
+    const jeRes = await postBalancedJournalEntry(sb, {
+      organizationId: orgId,
+      entryDate: String(paymentDate).slice(0, 10),
+      description: `Invoice Payment (${inv.invoice_number}) - ${inv.client_name}`,
+      sourceType: 'transaction',
+      sourceId: `invoice-payment:${payId}`,
+      currency: String(inv.currency || 'USD').toUpperCase(),
+      actorUserId: req.authUser?.id || null,
+      entryPrefix: 'INVPMT',
+      lines: jeLines,
+    });
+    if (!jeRes.success) {
+      return fail(res, 400, `Invoice payment journal posting failed: ${jeRes.error || 'Unable to post settlement journal'}`);
+    }
+
     const { error: payErr } = await sb.from('invoice_payments').insert({
       id: payId,
       invoice_id: inv.id,
@@ -369,31 +415,80 @@ export function createInvoicesRouter(): Router {
       action: 'payment',
       entity: 'invoice',
       entityId: inv.id,
-      details: { amount: payAmt, newPaid, newDue, newStatus },
+      details: { amount: payAmt, newPaid, newDue, newStatus, overpayment, journalEntryId: jeRes.journalEntryId },
     });
 
     return created(res, {
-      payment: { id: payId, amount: payAmt, paymentDate, referenceNumber },
+      payment: { id: payId, amount: payAmt, paymentDate, referenceNumber, journalEntryId: jeRes.journalEntryId },
       invoice: updatedInv,
     }, 'Payment successfully recorded against invoice');
   });
 
-  // POST /:id/void — Void an invoice
+  // POST /:id/void — Void an invoice (with balanced AR/Revenue reversal journal §8 L343)
   r.post('/:id/void', requirePermission('finance:post_ledger'), async (req: Request, res: Response) => {
     const orgId = getOrgId(req);
     const sb = getSupabaseAdminClient();
     if (!sb) return fail(res, 503, 'Database unavailable');
 
+    const { data: inv, error: fetchErr } = await sb
+      .from('invoices')
+      .select('*')
+      .eq('id', req.params.id)
+      .eq('organization_id', orgId)
+      .maybeSingle();
+
+    if (fetchErr) return fail(res, 500, fetchErr.message);
+    if (!inv) return notFound(res, 'Invoice not found');
+    if (inv.status === 'voided') {
+      return ok(res, inv, 'Invoice is already voided');
+    }
+    if (Number(inv.amount_paid || 0) > 0) {
+      return fail(res, 400, 'Cannot void an invoice that already has recorded payments. Issue a credit note or reverse payments first.');
+    }
+
+    let reversalJournalEntryId: string | null = null;
+    const totalAmt = Number(inv.total_amount || 0);
+    if (inv.status !== 'draft' && totalAmt > 0) {
+      const arGlId = await resolveGlAccountId(sb, orgId, 'asset', ['receivable', 'accounts_receivable']);
+      const revGlId = await resolveGlAccountId(sb, orgId, 'income', ['service_revenue', 'revenue', 'sales', 'income']);
+      const revRes = await postBalancedJournalEntry(sb, {
+        organizationId: orgId,
+        entryDate: new Date().toISOString().slice(0, 10),
+        description: `Void Invoice Reversal (${inv.invoice_number}) - ${inv.client_name}`,
+        sourceType: 'transaction',
+        sourceId: `invoice-void:${inv.id}`,
+        currency: String(inv.currency || 'USD').toUpperCase(),
+        actorUserId: req.authUser?.id || null,
+        entryPrefix: 'INVVOID',
+        lines: [
+          { accountId: revGlId, debit: totalAmt, credit: 0, description: `Reverse invoiced revenue (${inv.invoice_number})` },
+          { accountId: arGlId, debit: 0, credit: totalAmt, description: `Reverse Accounts Receivable (${inv.invoice_number})` },
+        ],
+      });
+      if (!revRes.success) {
+        return fail(res, 400, `Invoice void reversal journal failed: ${revRes.error || 'Unable to post reversal journal'}`);
+      }
+      reversalJournalEntryId = revRes.journalEntryId || null;
+    }
+
     const { data: updated, error } = await sb
       .from('invoices')
-      .update({ status: 'voided', updated_at: new Date().toISOString() })
+      .update({ status: 'voided', amount_due: 0, updated_at: new Date().toISOString() })
       .eq('id', req.params.id)
       .eq('organization_id', orgId)
       .select()
       .single();
 
     if (error) return fail(res, 500, error.message);
-    return ok(res, updated, 'Invoice marked as voided');
+
+    void logAuditEvent(req, {
+      action: 'void',
+      entity: 'invoice',
+      entityId: inv.id,
+      details: { fromStatus: inv.status, reversalJournalEntryId },
+    });
+
+    return ok(res, { ...updated, reversalJournalEntryId }, 'Invoice marked as voided');
   });
 
   return r;

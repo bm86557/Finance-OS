@@ -118,7 +118,7 @@ export function EnhancedLogicLearning() {
   const [correctionCategoryId, setCorrectionCategoryId] = useState('');
   const [correctionDepartmentId, setCorrectionDepartmentId] = useState('');
   const [correctionWorld, setCorrectionWorld] = useState<'business' | 'personal'>('business');
-  const [correctionScope, setCorrectionScope] = useState<'row' | 'batch' | 'future'>('future');
+  const [correctionScope, setCorrectionScope] = useState<'row' | 'batch' | 'future'>('row');
   const [reviewFilter, setReviewFilter] = useState<'all' | 'auto' | 'needs-review' | 'confirmed'>('all');
   const [categoryTypeFilter, setCategoryTypeFilter] = useState<'all' | 'expense' | 'income'>('all');
   const [categorySearch, setCategorySearch] = useState('');
@@ -190,7 +190,7 @@ export function EnhancedLogicLearning() {
       correctCategoryId: input.categoryId,
       departmentId: input.departmentId,
       world: input.world,
-      scope: input.scope ?? 'future',
+      scope: input.scope ?? 'row',
     }),
   );
 

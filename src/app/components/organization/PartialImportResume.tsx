@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../ui/card';
 import { Button } from '../ui/button';
 import { Badge } from '../ui/badge';
@@ -17,6 +17,8 @@ import {
   Eye
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { useAuth } from '@/contexts/AuthContext';
+import { apiGet, apiDelete } from '@/lib/apiClient';
 
 interface FailedTransaction {
   row: number;
@@ -116,32 +118,71 @@ const mockPartialImports: PartialImport[] = [
 ];
 
 export function PartialImportResume() {
-  const [imports, setImports] = useState<PartialImport[]>(mockPartialImports);
+  const { currentOrganization } = useAuth();
+  const orgId = currentOrganization?.id || '';
+  const [imports, setImports] = useState<PartialImport[]>([]);
   const [selectedImport, setSelectedImport] = useState<PartialImport | null>(null);
   const [showDetails, setShowDetails] = useState(false);
 
+  const loadPartialImports = useCallback(async () => {
+    if (!orgId) return;
+    try {
+      const res = await apiGet<any[]>(`/organizations/${encodeURIComponent(orgId)}/imports/history`);
+      const rows = Array.isArray(res.data) ? res.data : [];
+      const partials: PartialImport[] = rows
+        .filter((r: any) => {
+          const st = String(r.status || '').toLowerCase();
+          return st === 'failed' || st === 'partially_committed' || st === 'paused' || Number(r.failed_rows || r.failedRows || 0) > 0;
+        })
+        .map((r: any) => {
+          const total = Number(r.total_rows ?? r.totalRows ?? 0);
+          const imported = Number(r.imported_rows ?? r.importedRows ?? r.successful_rows ?? 0);
+          const failed = Number(r.failed_rows ?? r.failedRows ?? Math.max(0, total - imported));
+          return {
+            id: String(r.id),
+            fileName: String(r.file_name || r.fileName || 'Statement Import'),
+            accountName: String(r.bank_account_name || r.accountName || r.bank_account_id || 'Bank Account'),
+            startedAt: String(r.created_at || r.imported_at || '').replace('T', ' ').slice(0, 19),
+            status: String(r.status || '').toLowerCase() === 'paused' ? 'paused' : 'failed',
+            totalRows: total,
+            successfulRows: imported,
+            failedRows: failed,
+            failedTransactions: [],
+            errorSummary: {
+              date_format: 0,
+              missing_field: 0,
+              invalid_amount: 0,
+              duplicate: Number(r.duplicate_rows ?? r.duplicateRows ?? 0),
+            },
+          };
+        });
+      setImports(partials);
+    } catch (err) {
+      console.warn('[PartialImportResume] Could not load import history:', err);
+    }
+  }, [orgId]);
+
+  useEffect(() => {
+    void loadPartialImports();
+  }, [loadPartialImports]);
+
   const handleResumeImport = (importItem: PartialImport) => {
-    toast.success(`Resuming import: ${importItem.fileName}`);
-    
-    // Simulate resuming import
-    setTimeout(() => {
-      setImports(imports.filter(i => i.id !== importItem.id));
-      toast.success(`✅ Import completed! ${importItem.successfulRows} transactions added.`);
-    }, 2000);
+    toast.info(`Re-upload "${importItem.fileName}" in Import Statements — duplicate rows already committed will be skipped automatically.`);
   };
 
   const handleFixAndResume = (importItem: PartialImport) => {
-    const fixableErrors = importItem.failedTransactions.filter(t => t.canFix).length;
-    toast.success(`Attempting to fix ${fixableErrors} transactions...`);
-    
-    setTimeout(() => {
-      toast.success(`✅ Fixed ${fixableErrors} transactions! Resuming import...`);
-    }, 1500);
+    toast.info(`Open Import Statements to correct malformed rows in "${importItem.fileName}" and re-commit safely.`);
   };
 
-  const handleDeleteImport = (id: string) => {
-    setImports(imports.filter(i => i.id !== id));
-    toast.success('Failed import deleted');
+  const handleDeleteImport = async (id: string) => {
+    if (!orgId) return;
+    try {
+      await apiDelete(`/organizations/${encodeURIComponent(orgId)}/imports/history/${encodeURIComponent(id)}`);
+      setImports((prev) => prev.filter((i) => i.id !== id));
+      toast.success('Failed import record deleted');
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not delete import record');
+    }
   };
 
   const handleViewDetails = (importItem: PartialImport) => {

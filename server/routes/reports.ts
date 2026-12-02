@@ -1719,13 +1719,24 @@ export function createReportsRouter(): Router {
 
       const bsDiscrepancy = Math.round(Math.abs(totalAssets - (totalLiabilitiesRounded + totalEquity)) * 100) / 100;
 
-      // 2. Journal Balance Invariant
+      // 2. Journal Balance Invariant (authoritative posted journal_lines Debits vs Credits §15, §33 #8)
       let totalDebits = 0;
       let totalCredits = 0;
-      for (const t of allTxns) {
-        const amt = Math.abs(Number(t.amount || 0));
-        if (t.type === 'credit') totalCredits += amt;
-        else totalDebits += amt;
+      const { data: postedJeRows } = await sb
+        .from('journal_entries')
+        .select('id')
+        .eq('organization_id', orgId)
+        .eq('status', 'posted');
+      const postedJeIds = (postedJeRows || []).map((j: any) => j.id);
+      if (postedJeIds.length > 0) {
+        const { data: jLines } = await sb
+          .from('journal_lines')
+          .select('debit, credit')
+          .in('journal_entry_id', postedJeIds);
+        for (const l of jLines || []) {
+          totalDebits += Number(l.debit || 0);
+          totalCredits += Number(l.credit || 0);
+        }
       }
       totalDebits = Math.round(totalDebits * 100) / 100;
       totalCredits = Math.round(totalCredits * 100) / 100;

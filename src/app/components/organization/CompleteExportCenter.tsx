@@ -5,10 +5,10 @@ import { Input } from '../ui/input';
 import { Label } from '../ui/label';
 import { Badge } from '../ui/badge';
 import { Switch } from '../ui/switch';
-import { 
-  FileText, 
-  Download, 
-  FileSpreadsheet, 
+import {
+  FileText,
+  Download,
+  FileSpreadsheet,
   Calendar,
   TrendingUp,
   BarChart3,
@@ -92,13 +92,14 @@ export function CompleteExportCenter() {
     },
   ]);
 
-  const [dateFrom, setDateFrom] = useState('2025-01-01');
-  const [dateTo, setDateTo] = useState('2025-01-31');
-  const [selectedFormat, setSelectedFormat] = useState<'pdf' | 'excel' | 'csv'>('pdf');
+  const [dateFrom, setDateFrom] = useState(`${new Date().getFullYear()}-01-01`);
+  const [dateTo, setDateTo] = useState(new Date().toISOString().slice(0, 10));
+  const [selectedFormat, setSelectedFormat] = useState<'pdf' | 'excel' | 'csv'>('csv');
   const [includeCharts, setIncludeCharts] = useState(true);
   const [includeNotes, setIncludeNotes] = useState(false);
   const [comparePrevious, setComparePrevious] = useState(true);
   const [selectedReports, setSelectedReports] = useState<string[]>(['profit-loss', 'balance-sheet', 'cash-flow', 'net-worth']);
+  const [isGenerating, setIsGenerating] = useState(false);
 
   const toggleReport = (id: string) => {
     setSelectedReports(prev =>
@@ -114,23 +115,111 @@ export function CompleteExportCenter() {
     }
   };
 
-  const handleGenerateReports = () => {
+  const handleGenerateReports = async () => {
     if (selectedReports.length === 0) {
       toast.error('Please select at least one report');
       return;
     }
 
-    const formatLabel = selectedFormat === 'pdf' ? 'PDF' : selectedFormat === 'excel' ? 'Excel' : 'CSV';
-    toast.success(`Generating ${selectedReports.length} reports in ${formatLabel} format...`);
+    setIsGenerating(true);
+    try {
+      const payload: Record<string, any> = {
+        organizationId: svc.orgId,
+        generatedAt: new Date().toISOString(),
+        dateRange: { from: dateFrom, to: dateTo },
+        reports: {},
+      };
 
-    // Simulate report generation
-    setTimeout(() => {
-      toast.success(`✅ Generated ${selectedReports.length} reports successfully!`);
-    }, 2000);
+      const fetchers: Array<Promise<void>> = [];
+      if (selectedReports.includes('profit-loss')) {
+        fetchers.push(svc.reports.getProfitLoss(dateFrom, dateTo).then((r: any) => { payload.reports.profitLoss = r?.data ?? r ?? null; }));
+      }
+      if (selectedReports.includes('balance-sheet') || selectedReports.includes('net-worth')) {
+        fetchers.push(svc.reports.getBalanceSheet().then((r: any) => { payload.reports.balanceSheet = r?.data ?? r ?? null; }));
+      }
+      if (selectedReports.includes('cash-flow')) {
+        fetchers.push(svc.reports.getCashFlow(6).then((r: any) => { payload.reports.cashFlow = r?.data ?? r ?? null; }));
+      }
+      if (selectedReports.includes('transactions')) {
+        fetchers.push(svc.transactions.getAll({ pageSize: 1000, dateFrom, dateTo }).then(r => { payload.reports.transactions = r.data?.items ?? []; }));
+      }
+      if (selectedReports.includes('department-costing')) {
+        fetchers.push(svc.reports.getDepartmentProfitability().then((r: any) => { payload.reports.departmentCosting = r?.data ?? r ?? []; }));
+      }
+
+      await Promise.all(fetchers);
+
+      let content = '';
+      let mimeType = 'text/csv;charset=utf-8';
+      let ext = 'csv';
+
+      if (selectedFormat === 'csv' || selectedFormat === 'excel') {
+        const rows: string[][] = [['Report', 'Metric / Date', 'Details', 'Amount']];
+        if (payload.reports.profitLoss) {
+          const pl = payload.reports.profitLoss;
+          rows.push(['Profit & Loss', 'Total Revenue', `${dateFrom} to ${dateTo}`, String(pl.totalRevenue ?? pl.revenue ?? 0)]);
+          rows.push(['Profit & Loss', 'Total Expenses', `${dateFrom} to ${dateTo}`, String(pl.totalExpenses ?? pl.expenses ?? 0)]);
+          rows.push(['Profit & Loss', 'Net Profit', `${dateFrom} to ${dateTo}`, String(pl.netProfit ?? pl.netIncome ?? 0)]);
+        }
+        if (payload.reports.balanceSheet) {
+          const bs = payload.reports.balanceSheet;
+          rows.push(['Balance Sheet', 'Total Assets', dateTo, String(bs.totalAssets ?? bs.assets?.total ?? 0)]);
+          rows.push(['Balance Sheet', 'Total Liabilities', dateTo, String(bs.totalLiabilities ?? bs.liabilities?.total ?? 0)]);
+          rows.push(['Balance Sheet', 'Net Worth / Equity', dateTo, String(bs.netWorth ?? bs.equity?.total ?? 0)]);
+        }
+        if (payload.reports.cashFlow) {
+          const cf = payload.reports.cashFlow;
+          rows.push(['Cash Flow', 'Operating Inflows', `${dateFrom} to ${dateTo}`, String(cf.totalInflows ?? cf.operating?.inflows ?? 0)]);
+          rows.push(['Cash Flow', 'Operating Outflows', `${dateFrom} to ${dateTo}`, String(cf.totalOutflows ?? cf.operating?.outflows ?? 0)]);
+          rows.push(['Cash Flow', 'Net Cash Flow', `${dateFrom} to ${dateTo}`, String(cf.netCashFlow ?? 0)]);
+        }
+        if (Array.isArray(payload.reports.transactions)) {
+          for (const t of payload.reports.transactions) {
+            rows.push(['Transaction', String(t.date || ''), String(t.description || '').replace(/,/g, ' '), String(t.amount ?? 0)]);
+          }
+        }
+        content = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+        ext = 'csv';
+      } else {
+        content = JSON.stringify(payload, null, 2);
+        mimeType = 'application/json;charset=utf-8';
+        ext = 'json';
+      }
+
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `finance-os-reports-${dateFrom}-to-${dateTo}.${ext}`;
+      a.click();
+      URL.revokeObjectURL(url);
+
+      const today = new Date().toISOString().slice(0, 10);
+      setReports(prev => prev.map(r => (selectedReports.includes(r.id) ? { ...r, lastGenerated: today } : r)));
+      toast.success(`Exported ${selectedReports.length} live report(s) successfully.`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to export reports');
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
-  const handlePreviewReport = (reportId: string) => {
-    toast.success(`Opening preview for ${reports.find(r => r.id === reportId)?.name}...`);
+  const handlePreviewReport = async (reportId: string) => {
+    const label = reports.find(r => r.id === reportId)?.name || reportId;
+    try {
+      let data: any = null;
+      if (reportId === 'profit-loss') data = await svc.reports.getProfitLoss(dateFrom, dateTo);
+      else if (reportId === 'balance-sheet' || reportId === 'net-worth') data = await svc.reports.getBalanceSheet();
+      else if (reportId === 'cash-flow') data = await svc.reports.getCashFlow(6);
+      else if (reportId === 'transactions') data = (await svc.transactions.getAll({ pageSize: 100, dateFrom, dateTo })).data?.items;
+      else if (reportId === 'department-costing') data = await svc.reports.getDepartmentProfitability();
+
+      const blob = new Blob([JSON.stringify({ report: label, dateFrom, dateTo, data }, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (err: any) {
+      toast.error(err?.message || `Could not preview ${label}`);
+    }
   };
 
   const getFormatIcon = (format: string) => {
@@ -156,28 +245,28 @@ export function CompleteExportCenter() {
           <h2 className="text-2xl font-bold text-white mb-2">Export Center</h2>
           <p className="text-slate-400">Generate and download financial reports</p>
         </div>
+        <Button
+          onClick={handleGenerateReports}
+          className="bg-gradient-to-r from-blue-600 to-cyan-600"
+          disabled={selectedReports.length === 0}
+        >
+          <Download className="size-4 mr-2" />
+          Generate {selectedReports.length > 0 && `(${selectedReports.length})`}
+        </Button>
+        {featureFlags.export_to_quickbooks && (
           <Button
-            onClick={handleGenerateReports}
-            className="bg-gradient-to-r from-blue-600 to-cyan-600"
-            disabled={selectedReports.length === 0}
+            onClick={async () => {
+              const txRes = await svc.transactions.getAll({ pageSize: 1000 });
+              const txList = txRes.success && txRes.data?.items ? txRes.data.items : [];
+              exportToQuickBooks(txList, `quickbooks-export-${dateFrom}-to-${dateTo}`, 'iif');
+              toast.success('Exported ledger in QuickBooks (.IIF) format');
+            }}
+            className="bg-emerald-600 hover:bg-emerald-500 text-white ml-2"
           >
-            <Download className="size-4 mr-2" />
-            Generate {selectedReports.length > 0 && `(${selectedReports.length})`}
+            <FileSpreadsheet className="size-4 mr-2" />
+            Export to QuickBooks
           </Button>
-          {featureFlags.export_to_quickbooks && (
-            <Button
-              onClick={async () => {
-                const txRes = await svc.transactions.getAll({ pageSize: 1000 });
-                const txList = txRes.success && txRes.data?.items ? txRes.data.items : [];
-                exportToQuickBooks(txList, `quickbooks-export-${dateFrom}-to-${dateTo}`, 'iif');
-                toast.success('Exported ledger in QuickBooks (.IIF) format');
-              }}
-              className="bg-emerald-600 hover:bg-emerald-500 text-white ml-2"
-            >
-              <FileSpreadsheet className="size-4 mr-2" />
-              Export to QuickBooks
-            </Button>
-          )}
+        )}
       </div>
 
       {/* Export Configuration */}
@@ -220,11 +309,10 @@ export function CompleteExportCenter() {
             <div className="grid grid-cols-3 gap-3">
               <button
                 onClick={() => setSelectedFormat('pdf')}
-                className={`p-4 rounded-lg border transition-all ${
-                  selectedFormat === 'pdf'
-                    ? 'bg-red-500/10 border-red-500/50 text-red-400'
-                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                }`}
+                className={`p-4 rounded-lg border transition-all ${selectedFormat === 'pdf'
+                  ? 'bg-red-500/10 border-red-500/50 text-red-400'
+                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                  }`}
               >
                 <FileText className="size-6 mx-auto mb-2" />
                 <div className="font-medium text-sm">PDF</div>
@@ -232,11 +320,10 @@ export function CompleteExportCenter() {
               </button>
               <button
                 onClick={() => setSelectedFormat('excel')}
-                className={`p-4 rounded-lg border transition-all ${
-                  selectedFormat === 'excel'
-                    ? 'bg-green-500/10 border-green-500/50 text-green-400'
-                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                }`}
+                className={`p-4 rounded-lg border transition-all ${selectedFormat === 'excel'
+                  ? 'bg-green-500/10 border-green-500/50 text-green-400'
+                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                  }`}
               >
                 <FileSpreadsheet className="size-6 mx-auto mb-2" />
                 <div className="font-medium text-sm">Excel</div>
@@ -244,11 +331,10 @@ export function CompleteExportCenter() {
               </button>
               <button
                 onClick={() => setSelectedFormat('csv')}
-                className={`p-4 rounded-lg border transition-all ${
-                  selectedFormat === 'csv'
-                    ? 'bg-blue-500/10 border-blue-500/50 text-blue-400'
-                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                }`}
+                className={`p-4 rounded-lg border transition-all ${selectedFormat === 'csv'
+                  ? 'bg-blue-500/10 border-blue-500/50 text-blue-400'
+                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                  }`}
               >
                 <FileText className="size-6 mx-auto mb-2" />
                 <div className="font-medium text-sm">CSV</div>
@@ -260,7 +346,7 @@ export function CompleteExportCenter() {
           {/* Export Options */}
           <div className="space-y-3">
             <Label className="text-white mb-3 block">Export Options</Label>
-            
+
             {selectedFormat === 'pdf' && (
               <div className="flex items-center justify-between p-3 bg-slate-950 rounded-lg">
                 <div>
@@ -323,22 +409,19 @@ export function CompleteExportCenter() {
             return (
               <div
                 key={report.id}
-                className={`p-4 rounded-lg border transition-all ${
-                  !report.enabled
-                    ? 'opacity-50 bg-slate-950/50 border-slate-800'
-                    : isSelected
+                className={`p-4 rounded-lg border transition-all ${!report.enabled
+                  ? 'opacity-50 bg-slate-950/50 border-slate-800'
+                  : isSelected
                     ? 'bg-blue-950/20 border-blue-900/50'
                     : 'bg-slate-950 border-slate-800 hover:border-slate-700'
-                } ${!supportsFormat && report.enabled ? 'opacity-60' : ''}`}
+                  } ${!supportsFormat && report.enabled ? 'opacity-60' : ''}`}
               >
                 <div className="flex items-start gap-4">
                   {/* Icon */}
-                  <div className={`p-3 rounded-lg ${
-                    isSelected ? 'bg-blue-500/20' : 'bg-slate-900'
-                  }`}>
-                    <Icon className={`size-5 ${
-                      isSelected ? 'text-blue-400' : 'text-slate-400'
-                    }`} />
+                  <div className={`p-3 rounded-lg ${isSelected ? 'bg-blue-500/20' : 'bg-slate-900'
+                    }`}>
+                    <Icon className={`size-5 ${isSelected ? 'text-blue-400' : 'text-slate-400'
+                      }`} />
                   </div>
 
                   {/* Content */}
@@ -352,11 +435,10 @@ export function CompleteExportCenter() {
                         <button
                           onClick={() => supportsFormat && toggleReport(report.id)}
                           disabled={!supportsFormat}
-                          className={`size-6 rounded border transition-all flex items-center justify-center ${
-                            isSelected
-                              ? 'bg-blue-500 border-blue-500'
-                              : 'border-slate-700 hover:border-slate-600'
-                          } ${!supportsFormat ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                          className={`size-6 rounded border transition-all flex items-center justify-center ${isSelected
+                            ? 'bg-blue-500 border-blue-500'
+                            : 'border-slate-700 hover:border-slate-600'
+                            } ${!supportsFormat ? 'cursor-not-allowed' : 'cursor-pointer'}`}
                         >
                           {isSelected && <CheckCircle2 className="size-4 text-white" />}
                         </button>
@@ -368,11 +450,10 @@ export function CompleteExportCenter() {
                       {report.availableFormats.map((format) => (
                         <Badge
                           key={format}
-                          className={`text-xs ${
-                            format === selectedFormat
-                              ? 'bg-blue-500/20 text-blue-400 border-blue-500/30'
-                              : 'bg-slate-800 text-slate-400 border-slate-700'
-                          }`}
+                          className={`text-xs ${format === selectedFormat
+                            ? 'bg-blue-500/20 text-blue-400 border-blue-500/30'
+                            : 'bg-slate-800 text-slate-400 border-slate-700'
+                            }`}
                         >
                           {format.toUpperCase()}
                         </Badge>

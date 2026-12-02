@@ -8,6 +8,7 @@ import { getSupabaseAdminClient } from '../lib/supabaseAdmin.js';
 import { ok, created, fail, notImplemented } from '../lib/http.js';
 import { validateAIConfig, getDefaultAIConfig } from '../config/aiConfig.js';
 import { testAIConnection } from '../lib/aiClient.js';
+import { requirePermission } from '../middleware/auth.js';
 import type { AIConfig } from '../config/aiConfig.js';
 
 const AI_CONFIG_DOCS = `
@@ -68,7 +69,7 @@ export function createAIConfigRouter(): Router {
   /**
    * POST /ai/config - Set AI configuration with encrypted API key
    */
-  r.post('/config', async (req: Request, res: Response) => {
+  r.post('/config', requirePermission('org:manage_settings'), async (req: Request, res: Response) => {
     const orgId = req.params.organizationId;
     const { provider, model_name, api_key, base_url, temperature } = req.body as {
       provider: string;
@@ -129,7 +130,7 @@ export function createAIConfigRouter(): Router {
   /**
    * POST /ai/test-connection - Test AI API connection
    */
-  r.post('/test-connection', async (req: Request, res: Response) => {
+  r.post('/test-connection', requirePermission('org:manage_settings'), async (req: Request, res: Response) => {
     const orgId = req.params.organizationId;
     const sb = getSupabaseAdminClient();
 

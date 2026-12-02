@@ -423,6 +423,52 @@ export function EnhancedStatementImport({
       // Detect duplicates (1-to-1 consumed matching scoped to selectedAccount)
       findDuplicates(transactions, existingTransactions, selectedAccount);
 
+      // Server-side full-history duplicate check (§10 L431) to catch older duplicates beyond the 1,000-row client window
+      if (svc.orgId && selectedAccount && transactions.length > 0) {
+        try {
+          const { apiPostJson } = await import('@/lib/apiClient');
+          const dupRes = await apiPostJson<any, any[]>(
+            `/organizations/${encodeURIComponent(svc.orgId)}/imports/check-duplicates`,
+            {
+              bankAccountId: selectedAccount,
+              rows: transactions.map((t, idx) => ({
+                rowIndex: idx,
+                date: t.date,
+                narration: t.narration,
+                amount: t.amount,
+                type: t.type,
+              })),
+            },
+          );
+          if (dupRes.success && Array.isArray(dupRes.data) && dupRes.data.length > 0) {
+            const dupIndices = new Set<number>(
+              dupRes.data
+                .map((d: any) => Number(d.row_index ?? d.rowIndex))
+                .filter((n: number) => Number.isFinite(n)),
+            );
+            transactions.forEach((txn, idx) => {
+              if (dupIndices.has(idx) && !txn.isDuplicate) {
+                txn.isDuplicate = true;
+              }
+            });
+          }
+        } catch (dupErr) {
+          console.warn('[import] Server duplicate check skipped (non-fatal):', dupErr);
+        }
+      }
+
+      // Statement running-balance continuity check (§10 L435) when a balance column is mapped
+      const rowsWithBal = transactions.filter((t: any) => typeof t.balance === 'number' && Number.isFinite(t.balance));
+      if (rowsWithBal.length >= 2) {
+        const firstBal = Number((rowsWithBal[0] as any).balance);
+        const lastBal = Number((rowsWithBal[rowsWithBal.length - 1] as any).balance);
+        const netAfterFirst = rowsWithBal.slice(1).reduce((acc, t) => acc + (t.type === 'credit' ? t.amount : -t.amount), 0);
+        const variance = Math.round(Math.abs((firstBal + netAfterFirst) - lastBal) * 100) / 100;
+        if (variance > 0.05) {
+          toast.warning(`Statement balance continuity notice: calculated vs. running balance differs by ${variance.toFixed(2)}. Please review rows before committing.`);
+        }
+      }
+
       // Try to classify with AI (don't fail import if this fails)
       try {
         const batchPayload = transactions.map(t => ({

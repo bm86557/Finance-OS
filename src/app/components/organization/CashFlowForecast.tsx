@@ -62,6 +62,7 @@ export function CashFlowForecast() {
 
   // Live Supabase DB Forecast State
   const [forecastData, setForecastData] = useState<any>(null);
+  const [combinedForecast, setCombinedForecast] = useState<any>(null);
   const [forecastLoading, setForecastLoading] = useState(false);
   const [forecastError, setForecastError] = useState<string | null>(null);
 
@@ -71,17 +72,27 @@ export function CashFlowForecast() {
     setForecastLoading(true);
     setForecastError(null);
     try {
-      const { getCashFlowForecast, generateCashFlowForecast } = await import('@/services/supabaseCashFlowService');
+      const [{ getCashFlowForecast, generateCashFlowForecast }, { apiGet }] = await Promise.all([
+        import('@/services/supabaseCashFlowService'),
+        import('@/lib/apiClient'),
+      ]);
       const horizonDays = parseInt(timeRange, 10);
 
-      const result = forceRegenerate
-        ? await generateCashFlowForecast(svc.orgId, horizonDays, selectedScenario)
-        : await getCashFlowForecast(svc.orgId, horizonDays, selectedScenario);
+      const horizonMonths = Math.max(1, Math.round(horizonDays / 30));
+      const [result, combinedRes] = await Promise.all([
+        forceRegenerate
+          ? generateCashFlowForecast(svc.orgId, horizonDays, selectedScenario)
+          : getCashFlowForecast(svc.orgId, horizonDays, selectedScenario),
+        apiGet<any>(`/organizations/${encodeURIComponent(svc.orgId)}/reports/forecast/combined?horizonMonths=${horizonMonths}&scenario=${selectedScenario}`).catch(() => null),
+      ]);
 
       if (result.success && result.data) {
         setForecastData(result.data);
       } else {
         setForecastError(result.error || 'Failed to retrieve forecast from Supabase DB');
+      }
+      if (combinedRes && (combinedRes as any).data) {
+        setCombinedForecast((combinedRes as any).data);
       }
     } catch (err) {
       console.error('[CashFlowForecast] Error fetching forecast from Supabase DB:', err);
@@ -229,6 +240,54 @@ export function CashFlowForecast() {
           </div>
         </div>
       </motion.div>
+
+      {/* Server Cutoff Date, Assumptions & Profit/Capacity Forecast (§15) */}
+      {(forecastData?.cutoffDate || combinedForecast?.cutoffDate || combinedForecast?.profitForecast || combinedForecast?.capacityForecast) && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="rounded-xl p-4 bg-slate-900/80 border border-slate-800">
+            <div className="text-xs uppercase tracking-wider text-cyan-400 font-semibold mb-1">
+              Forecast Basis &amp; Cutoff (§15)
+            </div>
+            <div className="text-sm text-white font-medium">
+              Cutoff: {combinedForecast?.cutoffDate || forecastData?.cutoffDate || new Date().toISOString().slice(0, 10)}
+            </div>
+            <div className="text-xs text-slate-400 mt-1">
+              {combinedForecast?.assumptions?.description
+                || (Array.isArray(forecastData?.assumptions) && forecastData.assumptions.length > 0
+                  ? forecastData.assumptions.slice(0, 2).join(' · ')
+                  : scenarios[selectedScenario].description)}
+            </div>
+          </div>
+
+          {combinedForecast?.profitForecast?.kpis && (
+            <div className="rounded-xl p-4 bg-slate-900/80 border border-slate-800">
+              <div className="text-xs uppercase tracking-wider text-emerald-400 font-semibold mb-1">
+                Profit Forecast ({timeRange}d)
+              </div>
+              <div className="text-lg font-bold text-white">
+                {formatCurrency(Number(combinedForecast.profitForecast.kpis.netIncome ?? 0), orgCurrency)}
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                Rev: {formatCurrency(Number(combinedForecast.profitForecast.kpis.totalRevenue ?? 0), orgCurrency)} · Margin: {Number(combinedForecast.profitForecast.kpis.averageMarginPercent ?? 0).toFixed(1)}%
+              </div>
+            </div>
+          )}
+
+          {combinedForecast?.capacityForecast?.kpis && (
+            <div className="rounded-xl p-4 bg-slate-900/80 border border-slate-800">
+              <div className="text-xs uppercase tracking-wider text-purple-400 font-semibold mb-1">
+                Capacity Forecast ({timeRange}d)
+              </div>
+              <div className="text-lg font-bold text-white">
+                {Number(combinedForecast.capacityForecast.kpis.averageUtilizationPercent ?? 0).toFixed(1)}% Target Utilization
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                {Number(combinedForecast.capacityForecast.kpis.totalBillableHours ?? 0).toLocaleString()}h billable / {Number(combinedForecast.capacityForecast.kpis.totalCapacityHours ?? 0).toLocaleString()}h capacity
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {error && (
         <div

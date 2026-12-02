@@ -444,33 +444,29 @@ export function createSimulatorRouter(): Router {
       }
     }
 
-    if (snapshotParam !== 'live_90d') {
-      // Return specific approved historical snapshot requested (§14), converted to org base currency
-      const scaleToOrg = (amt: number) => Math.round(convertCurrency(amt, 'PKR', orgCurrency));
-      return ok(res, {
-        monthlyRevenue: scaleToOrg(selectedSnapshot.monthlyRevenue),
-        monthlyExpense: scaleToOrg(selectedSnapshot.monthlyExpense),
-        currentTeam: selectedSnapshot.currentTeam,
-        avgSalary: scaleToOrg(selectedSnapshot.avgSalary),
-        utilizationRate: selectedSnapshot.utilizationRate,
-        liquidCash: scaleToOrg(selectedSnapshot.liquidCash),
-        historyDays: 90,
-        hasSufficientHistory: true,
-        currency: orgCurrency,
-        snapshotId: selectedSnapshot.id,
-        snapshotName: selectedSnapshot.name,
-        snapshotDescription: selectedSnapshot.description,
-        availableSnapshots: Object.values(APPROVED_SNAPSHOTS).map(s => ({
-          id: s.id,
-          name: s.name,
-          description: s.description,
-        })),
-        thresholds: {
-          healthy_margin_pct: 30,
-          minimum_margin_pct: 20,
-          good_revenue_per_head: scaleToOrg(140000),
-        },
-      });
+    // Always compute live org baseline from real Supabase ledger/bank/member data (§14 — no hardcoded mock PKR snapshots)
+    if (sb) {
+      try {
+        const liveBaseline = await computeLiveOrgBaseline(sb, orgId);
+        if (liveBaseline && liveBaseline.hasSufficientHistory) {
+          return ok(res, {
+            ...liveBaseline,
+            currency: orgCurrency,
+            snapshotId: 'live_90d',
+            snapshotName: APPROVED_SNAPSHOTS.live_90d.name,
+            snapshotDescription: APPROVED_SNAPSHOTS.live_90d.description,
+            availableSnapshots: [
+              {
+                id: 'live_90d',
+                name: APPROVED_SNAPSHOTS.live_90d.name,
+                description: APPROVED_SNAPSHOTS.live_90d.description,
+              },
+            ],
+          });
+        }
+      } catch (liveErr) {
+        console.warn('[simulator.baseline] Live baseline lookup failed:', liveErr);
+      }
     }
 
     if (sb) {
@@ -638,6 +634,11 @@ export function createSimulatorRouter(): Router {
     const sb = getSupabaseAdminClient();
     if (!sb) return res.status(503).json({ success: false, error: 'Database connection not available' });
 
+    // Enforce scenario visibility (§14, §33 #11): private -> creator only; management -> owner/admin/accountant/manager
+    const callerId = (req as any).authUser?.id;
+    const callerRole = String((req as any).orgEffectiveRole ?? (req as any).orgMembership?.role ?? 'viewer').toLowerCase();
+    const isManagement = ['owner', 'admin', 'accountant', 'manager'].includes(callerRole);
+
     try {
       const { data, error } = await sb
         .from('what_if_scenarios')
@@ -650,7 +651,14 @@ export function createSimulatorRouter(): Router {
         return ok(res, []);
       }
 
-      return ok(res, (data || []).map(mapDbToScenario));
+      const visible = (data || []).filter((row: any) => {
+        const vis = String(row.visibility || 'organization').toLowerCase();
+        if (vis === 'private') return !row.created_by || row.created_by === callerId || callerRole === 'owner';
+        if (vis === 'management') return isManagement;
+        return true;
+      });
+
+      return ok(res, visible.map(mapDbToScenario));
     } catch (err) {
       console.error('[simulator.scenarios.list] Unexpected error:', err);
       return ok(res, []);
@@ -785,29 +793,73 @@ export function createSimulatorRouter(): Router {
     const sb = getSupabaseAdminClient();
     if (!sb) return res.status(503).json({ success: false, error: 'Database connection not available' });
 
-    const { name, revenueChangePct, expenseChangePct, priceIncreasePct, utilizationRatePct, newHires, avgSalary, lastResult } = req.body;
+    const {
+      name,
+      revenueChangePct,
+      expenseChangePct,
+      priceIncreasePct,
+      utilizationRatePct,
+      newHires,
+      avgSalary,
+      salaryChangePct,
+      hoursChangePct,
+      billingRateChangePct,
+      occupancyCostPct,
+      vendorCostChangePct,
+      fxSensitivityPct,
+      allocationMethod,
+      visibility,
+      baselineSnapshotId,
+      aiAnalysis,
+      lastResult,
+    } = req.body;
     if (!name || typeof name !== 'string' || name.trim().length === 0) {
       return fail(res, 400, 'Scenario name is required');
     }
 
+    const basePatch: Record<string, unknown> = {
+      name: name.trim(),
+      revenue_change_pct: Number(revenueChangePct ?? 0),
+      expense_change_pct: Number(expenseChangePct ?? 0),
+      price_increase_pct: Number(priceIncreasePct ?? 0),
+      utilization_rate_pct: Number(utilizationRatePct ?? 75),
+      new_hires: Math.round(Number(newHires ?? 0)),
+      avg_salary: Number(avgSalary ?? 0),
+      last_result: lastResult ?? null,
+      updated_at: new Date().toISOString(),
+    };
+    const extendedPatch: Record<string, unknown> = { ...basePatch };
+    if (salaryChangePct !== undefined) extendedPatch.salary_change_pct = Number(salaryChangePct);
+    if (hoursChangePct !== undefined) extendedPatch.hours_change_pct = Number(hoursChangePct);
+    if (billingRateChangePct !== undefined) extendedPatch.billing_rate_change_pct = Number(billingRateChangePct);
+    if (occupancyCostPct !== undefined) extendedPatch.occupancy_cost_pct = Number(occupancyCostPct);
+    if (vendorCostChangePct !== undefined) extendedPatch.vendor_cost_change_pct = Number(vendorCostChangePct);
+    if (fxSensitivityPct !== undefined) extendedPatch.fx_sensitivity_pct = Number(fxSensitivityPct);
+    if (allocationMethod !== undefined) extendedPatch.allocation_method = String(allocationMethod);
+    if (visibility !== undefined) extendedPatch.visibility = visibility === 'private' || visibility === 'management' ? visibility : 'organization';
+    if (baselineSnapshotId !== undefined) extendedPatch.baseline_snapshot_id = String(baselineSnapshotId);
+    if (aiAnalysis !== undefined) extendedPatch.ai_analysis = aiAnalysis;
+
     try {
-      const { data, error } = await sb
+      let { data, error } = await sb
         .from('what_if_scenarios')
-        .update({
-          name: name.trim(),
-          revenue_change_pct: Number(revenueChangePct ?? 0),
-          expense_change_pct: Number(expenseChangePct ?? 0),
-          price_increase_pct: Number(priceIncreasePct ?? 0),
-          utilization_rate_pct: Number(utilizationRatePct ?? 75),
-          new_hires: Math.round(Number(newHires ?? 0)),
-          avg_salary: Number(avgSalary ?? 0),
-          last_result: lastResult ?? null,
-          updated_at: new Date().toISOString(),
-        })
+        .update(extendedPatch)
         .eq('organization_id', orgId)
         .eq('id', scenarioId)
         .select('*')
         .maybeSingle();
+
+      if (error && (error.code === 'PGRST204' || error.message?.includes('column'))) {
+        const retry = await sb
+          .from('what_if_scenarios')
+          .update(basePatch)
+          .eq('organization_id', orgId)
+          .eq('id', scenarioId)
+          .select('*')
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
 
       if (error) return fail(res, 500, error.message);
       if (!data) return notFound(res, 'Scenario not found');
@@ -949,14 +1001,14 @@ Translate this request into exact hypothetical scenario parameters. Return ONLY 
     const baseMargin = baseRev > 0 ? Math.round((baseProfit / baseRev) * 1000) / 10 : 0;
     const deptBreakdown = Array.isArray(impact.departmentImpact)
       ? impact.departmentImpact.map((d: any) => ({
-          department: d.departmentName,
-          baselineCost: d.baselineCost,
-          scenarioCost: d.scenarioCost,
-          costDelta: d.costDelta,
-          scenarioProfit: d.scenarioProfit,
-          baselineMarginPct: d.baselineMargin,
-          scenarioMarginPct: d.scenarioMargin,
-        }))
+        department: d.departmentName,
+        baselineCost: d.baselineCost,
+        scenarioCost: d.scenarioCost,
+        costDelta: d.costDelta,
+        scenarioProfit: d.scenarioProfit,
+        baselineMarginPct: d.baselineMargin,
+        scenarioMarginPct: d.scenarioMargin,
+      }))
       : [];
     const formatRunwayLabel = (burn: number, months: number) =>
       burn <= 0 || months >= 999 ? 'Cash Generative (net positive, no cash burn)' : `${months} months`;
@@ -965,31 +1017,31 @@ Translate this request into exact hypothetical scenario parameters. Return ONLY 
 
     const uncertaintySummary = impact.uncertainty
       ? {
-          stressDownside: {
-            ...impact.uncertainty.stressCase,
-            runwayStatus: formatRunwayLabel(
-              impact.uncertainty.stressCase?.profit < 0 ? Math.abs(impact.uncertainty.stressCase.profit) : 0,
-              Number(impact.uncertainty.stressCase?.runwayMonths ?? 999),
-            ),
-            runwayMonths: undefined,
-          },
-          expectedPlan: {
-            ...impact.uncertainty.expectedCase,
-            runwayStatus: formatRunwayLabel(
-              impact.uncertainty.expectedCase?.profit < 0 ? Math.abs(impact.uncertainty.expectedCase.profit) : 0,
-              Number(impact.uncertainty.expectedCase?.runwayMonths ?? 999),
-            ),
-            runwayMonths: undefined,
-          },
-          bullUpside: {
-            ...impact.uncertainty.bullCase,
-            runwayStatus: formatRunwayLabel(
-              impact.uncertainty.bullCase?.profit < 0 ? Math.abs(impact.uncertainty.bullCase.profit) : 0,
-              Number(impact.uncertainty.bullCase?.runwayMonths ?? 999),
-            ),
-            runwayMonths: undefined,
-          },
-        }
+        stressDownside: {
+          ...impact.uncertainty.stressCase,
+          runwayStatus: formatRunwayLabel(
+            impact.uncertainty.stressCase?.profit < 0 ? Math.abs(impact.uncertainty.stressCase.profit) : 0,
+            Number(impact.uncertainty.stressCase?.runwayMonths ?? 999),
+          ),
+          runwayMonths: undefined,
+        },
+        expectedPlan: {
+          ...impact.uncertainty.expectedCase,
+          runwayStatus: formatRunwayLabel(
+            impact.uncertainty.expectedCase?.profit < 0 ? Math.abs(impact.uncertainty.expectedCase.profit) : 0,
+            Number(impact.uncertainty.expectedCase?.runwayMonths ?? 999),
+          ),
+          runwayMonths: undefined,
+        },
+        bullUpside: {
+          ...impact.uncertainty.bullCase,
+          runwayStatus: formatRunwayLabel(
+            impact.uncertainty.bullCase?.profit < 0 ? Math.abs(impact.uncertainty.bullCase.profit) : 0,
+            Number(impact.uncertainty.bullCase?.runwayMonths ?? 999),
+          ),
+          runwayMonths: undefined,
+        },
+      }
       : null;
 
     try {

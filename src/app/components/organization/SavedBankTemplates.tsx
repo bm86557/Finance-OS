@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../ui/card';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ViewHeader } from './ViewHeader';
+import { useAuth } from '@/contexts/AuthContext';
+import { apiGet, apiPostJson, apiDelete } from '@/lib/apiClient';
 
 interface ColumnMapping {
   csvColumn: string;
@@ -109,7 +111,11 @@ const systemFields = [
 ];
 
 export function SavedBankTemplates() {
-  const [templates, setTemplates] = useState<BankTemplate[]>(mockTemplates);
+  const { currentOrganization } = useAuth();
+  const orgId = currentOrganization?.id || '';
+  const defaultCurrency = (currentOrganization?.currency || 'USD').toUpperCase();
+
+  const [templates, setTemplates] = useState<BankTemplate[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState<BankTemplate | null>(null);
   const [viewDialogOpen, setViewDialogOpen] = useState(false);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
@@ -119,8 +125,45 @@ export function SavedBankTemplates() {
   const [templateName, setTemplateName] = useState('');
   const [bankName, setBankName] = useState('');
   const [accountType, setAccountType] = useState('');
-  const [dateFormat, setDateFormat] = useState('DD/MM/YYYY');
-  const [currency, setCurrency] = useState('PKR');
+  const [dateFormat, setDateFormat] = useState('YYYY-MM-DD');
+  const [currency, setCurrency] = useState(defaultCurrency);
+
+  const loadTemplates = useCallback(async () => {
+    if (!orgId) return;
+    try {
+      const res = await apiGet<any[]>(`/organizations/${encodeURIComponent(orgId)}/imports/templates`);
+      const rows = Array.isArray(res.data) ? res.data : [];
+      const mapped: BankTemplate[] = rows.map((row: any) => {
+        const colMap = row.column_mapping || row.columnMapping || {};
+        const mappings: ColumnMapping[] = Object.entries(colMap)
+          .filter(([, v]) => Boolean(v))
+          .map(([systemField, csvColumn]) => ({
+            csvColumn: String(csvColumn),
+            systemField,
+            sampleValue: '',
+          }));
+        return {
+          id: String(row.id),
+          name: String(row.name || row.template_name || 'Bank Template'),
+          bankName: String(row.bank_name || row.bankName || 'Bank'),
+          accountType: String(row.account_type || row.accountType || 'Current'),
+          dateFormat: String(row.date_format || row.dateFormat || 'YYYY-MM-DD'),
+          currency: String(row.currency || defaultCurrency).toUpperCase(),
+          columnMappings: mappings,
+          createdAt: String(row.created_at || '').slice(0, 10) || '-',
+          lastUsed: String(row.updated_at || row.last_used_at || '').slice(0, 10) || '-',
+          timesUsed: Number(row.usage_count || row.times_used || 0),
+        };
+      });
+      setTemplates(mapped);
+    } catch (err) {
+      console.warn('[SavedBankTemplates] Failed to load templates:', err);
+    }
+  }, [orgId, defaultCurrency]);
+
+  useEffect(() => {
+    void loadTemplates();
+  }, [loadTemplates]);
 
   const handleViewTemplate = (template: BankTemplate) => {
     setSelectedTemplate(template);
@@ -138,22 +181,35 @@ export function SavedBankTemplates() {
     setCreateDialogOpen(true);
   };
 
-  const handleDeleteTemplate = (id: string) => {
-    setTemplates(templates.filter(t => t.id !== id));
-    toast.success('Template deleted successfully');
+  const handleDeleteTemplate = async (id: string) => {
+    if (!orgId) return;
+    try {
+      await apiDelete(`/organizations/${encodeURIComponent(orgId)}/imports/templates/${encodeURIComponent(id)}`);
+      setTemplates((prev) => prev.filter((t) => t.id !== id));
+      toast.success('Template deleted successfully');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to delete template');
+    }
   };
 
-  const handleDuplicateTemplate = (template: BankTemplate) => {
-    const newTemplate = {
-      ...template,
-      id: Date.now().toString(),
-      name: `${template.name} (Copy)`,
-      createdAt: new Date().toISOString().split('T')[0],
-      lastUsed: '-',
-      timesUsed: 0,
-    };
-    setTemplates([newTemplate, ...templates]);
-    toast.success('Template duplicated successfully');
+  const handleDuplicateTemplate = async (template: BankTemplate) => {
+    if (!orgId) return;
+    try {
+      const colMap: Record<string, string> = {};
+      for (const m of template.columnMappings) colMap[m.systemField] = m.csvColumn;
+      await apiPostJson(`/organizations/${encodeURIComponent(orgId)}/imports/templates`, {
+        name: `${template.name} (Copy)`,
+        bankName: template.bankName,
+        accountType: template.accountType,
+        dateFormat: template.dateFormat,
+        currency: template.currency,
+        columnMapping: colMap,
+      });
+      await loadTemplates();
+      toast.success('Template duplicated successfully');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to duplicate template');
+    }
   };
 
   const handleCreateTemplate = () => {
@@ -161,58 +217,42 @@ export function SavedBankTemplates() {
     setTemplateName('');
     setBankName('');
     setAccountType('');
-    setDateFormat('DD/MM/YYYY');
-    setCurrency('PKR');
+    setDateFormat('YYYY-MM-DD');
+    setCurrency(defaultCurrency);
     setCreateDialogOpen(true);
   };
 
-  const handleSaveTemplate = () => {
+  const handleSaveTemplate = async () => {
     if (!templateName || !bankName) {
       toast.error('Please fill in all required fields');
       return;
     }
+    if (!orgId) return;
 
-    if (editMode && selectedTemplate) {
-      // Update existing template
-      setTemplates(templates.map(t => 
-        t.id === selectedTemplate.id
-          ? { ...t, name: templateName, bankName, accountType, dateFormat, currency }
-          : t
-      ));
-      toast.success('Template updated successfully');
-    } else {
-      // Create new template
-      const newTemplate: BankTemplate = {
-        id: Date.now().toString(),
+    try {
+      const colMap: Record<string, string> = {};
+      if (editMode && selectedTemplate) {
+        for (const m of selectedTemplate.columnMappings) colMap[m.systemField] = m.csvColumn;
+      }
+      await apiPostJson(`/organizations/${encodeURIComponent(orgId)}/imports/templates`, {
+        id: editMode && selectedTemplate ? selectedTemplate.id : undefined,
         name: templateName,
         bankName,
         accountType,
         dateFormat,
         currency,
-        columnMappings: [],
-        createdAt: new Date().toISOString().split('T')[0],
-        lastUsed: '-',
-        timesUsed: 0,
-      };
-      setTemplates([newTemplate, ...templates]);
-      toast.success('Template created successfully');
+        columnMapping: colMap,
+      });
+      await loadTemplates();
+      toast.success(editMode ? 'Template updated successfully' : 'Template saved to database');
+      setCreateDialogOpen(false);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to save template');
     }
-
-    setCreateDialogOpen(false);
   };
 
   const handleUseTemplate = (template: BankTemplate) => {
-    // Update last used and times used
-    setTemplates(templates.map(t => 
-      t.id === template.id
-        ? { 
-            ...t, 
-            lastUsed: new Date().toISOString().split('T')[0],
-            timesUsed: t.timesUsed + 1 
-          }
-        : t
-    ));
-    toast.success(`Using template: ${template.name}`);
+    toast.success(`Template "${template.name}" is ready for selection in Import Statements`);
   };
 
   return (

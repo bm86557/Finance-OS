@@ -128,7 +128,7 @@ function departmentsToCsv(depts: DepartmentProfitability[]): string {
   return rowsToCsv(rows);
 }
 
-type ReportView = 'overview' | 'pl' | 'balance' | 'cashflow' | 'department';
+type ReportView = 'overview' | 'pl' | 'balance' | 'cashflow' | 'department' | 'ledger';
 
 export function ReportsView() {
   const svc = useOrgServices();
@@ -148,6 +148,12 @@ export function ReportsView() {
   const [balanceData, setBalanceData] = useState<BalanceSheetReport | null>(null);
   const [cashFlowData, setCashFlowData] = useState<CashFlowReport[]>([]);
   const [deptData, setDeptData] = useState<DepartmentProfitability[]>([]);
+  const [ledgerSubTab, setLedgerSubTab] = useState<'trial-balance' | 'general-ledger' | 'aging' | 'tax'>('trial-balance');
+  const [trialBalanceData, setTrialBalanceData] = useState<any>(null);
+  const [generalLedgerData, setGeneralLedgerData] = useState<any>(null);
+  const [agingData, setAgingData] = useState<any>(null);
+  const [taxSummaryData, setTaxSummaryData] = useState<any>(null);
+  const [ledgerLoading, setLedgerLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -176,6 +182,32 @@ export function ReportsView() {
       setDateTo('2030-12-31');
     }
   }, [selectedPeriod]);
+
+  // Lazy-load §15 Accounting & Compliance reports when the Ledger & Tax tab is opened
+  useEffect(() => {
+    if (activeView !== 'ledger' || !svc.orgId) return;
+    let active = true;
+    setLedgerLoading(true);
+    void import('@/lib/apiClient').then(({ apiGet }) => {
+      const base = `/organizations/${encodeURIComponent(svc.orgId)}/reports`;
+      const q = `?from=${encodeURIComponent(dateFrom)}&to=${encodeURIComponent(dateTo)}`;
+      return Promise.all([
+        apiGet<any>(`${base}/trial-balance${q}`).catch(() => null),
+        apiGet<any>(`${base}/general-ledger${q}`).catch(() => null),
+        apiGet<any>(`${base}/aging?asOf=${encodeURIComponent(dateTo)}`).catch(() => null),
+        apiGet<any>(`${base}/tax-summary${q}`).catch(() => null),
+      ]).then(([tb, gl, ag, tx]) => {
+        if (!active) return;
+        setTrialBalanceData((tb as any)?.data ?? null);
+        setGeneralLedgerData((gl as any)?.data ?? null);
+        setAgingData((ag as any)?.data ?? null);
+        setTaxSummaryData((tx as any)?.data ?? null);
+      });
+    }).finally(() => {
+      if (active) setLedgerLoading(false);
+    });
+    return () => { active = false; };
+  }, [activeView, svc.orgId, dateFrom, dateTo, refreshKey]);
 
   // Fetch all data on mount and when dates change (parallelized for high performance)
   useEffect(() => {
@@ -808,6 +840,7 @@ export function ReportsView() {
     { id: 'balance' as const, label: 'Balance Sheet', icon: Scale },
     { id: 'cashflow' as const, label: 'Cash Flow', icon: Wallet },
     { id: 'department' as const, label: 'Department P&L', icon: Users },
+    { id: 'ledger' as const, label: 'Ledger & Tax', icon: FileText },
   ];
 
   return (
@@ -2189,6 +2222,183 @@ export function ReportsView() {
               </BarChart>
             </ResponsiveContainer>
           </motion.div>
+        </div>
+      )}
+
+      {activeView === 'ledger' && (
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-2">
+              {([
+                { id: 'trial-balance', label: 'Trial Balance' },
+                { id: 'general-ledger', label: 'General Ledger' },
+                { id: 'aging', label: 'AR / AP Aging' },
+                { id: 'tax', label: 'Tax Summary' },
+              ] as const).map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => setLedgerSubTab(t.id)}
+                  className={`px-4 py-2 rounded-xl text-sm font-medium transition-all ${
+                    ledgerSubTab === t.id
+                      ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                      : 'bg-slate-900/70 text-slate-400 border border-slate-800 hover:text-white'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            {ledgerLoading && (
+              <span className="text-xs text-slate-400">Loading authoritative ledger data…</span>
+            )}
+          </div>
+
+          {ledgerSubTab === 'trial-balance' && (
+            <div className="rounded-2xl p-6 bg-slate-900/80 border border-slate-800 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-lg font-semibold text-white">Trial Balance (Posted Journal Lines)</h3>
+                  <p className="text-xs text-slate-400">{dateFrom} to {dateTo}</p>
+                </div>
+                {trialBalanceData && (
+                  <span className={`px-3 py-1 rounded-full text-xs font-semibold ${
+                    Number(trialBalanceData.difference ?? 0) === 0
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-red-500/20 text-red-300 border border-red-500/30'
+                  }`}>
+                    {Number(trialBalanceData.difference ?? 0) === 0 ? 'Balanced (Dr = Cr)' : `Out of Balance: ${formatCurrency(Number(trialBalanceData.difference || 0))}`}
+                  </span>
+                )}
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-left text-slate-400">
+                      <th className="py-2 pr-4">Account</th>
+                      <th className="py-2 pr-4">Type</th>
+                      <th className="py-2 pr-4 text-right">Debit</th>
+                      <th className="py-2 text-right">Credit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(trialBalanceData?.accounts || trialBalanceData?.rows || []).map((row: any, idx: number) => (
+                      <tr key={row.accountId || idx} className="border-b border-slate-800/60 text-slate-200">
+                        <td className="py-2 pr-4 font-medium">{row.accountName || row.name || row.accountCode || 'Account'}</td>
+                        <td className="py-2 pr-4 capitalize text-slate-400">{row.accountType || row.type || '—'}</td>
+                        <td className="py-2 pr-4 text-right">{formatCurrency(Number(row.debit || row.totalDebit || 0))}</td>
+                        <td className="py-2 text-right">{formatCurrency(Number(row.credit || row.totalCredit || 0))}</td>
+                      </tr>
+                    ))}
+                    {!(trialBalanceData?.accounts || trialBalanceData?.rows || []).length && (
+                      <tr>
+                        <td colSpan={4} className="py-6 text-center text-slate-500">No posted journal entries in this period.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                  {trialBalanceData && (
+                    <tfoot>
+                      <tr className="border-t-2 border-slate-700 font-semibold text-white">
+                        <td colSpan={2} className="py-3">Totals</td>
+                        <td className="py-3 pr-4 text-right">{formatCurrency(Number(trialBalanceData.totalDebits ?? trialBalanceData.totalDebit ?? 0))}</td>
+                        <td className="py-3 text-right">{formatCurrency(Number(trialBalanceData.totalCredits ?? trialBalanceData.totalCredit ?? 0))}</td>
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+            </div>
+          )}
+
+          {ledgerSubTab === 'general-ledger' && (
+            <div className="rounded-2xl p-6 bg-slate-900/80 border border-slate-800 space-y-4">
+              <h3 className="text-lg font-semibold text-white">General Ledger Entries ({dateFrom} to {dateTo})</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-left text-slate-400">
+                      <th className="py-2 pr-4">Date</th>
+                      <th className="py-2 pr-4">Entry #</th>
+                      <th className="py-2 pr-4">Description</th>
+                      <th className="py-2 pr-4 text-right">Debit</th>
+                      <th className="py-2 text-right">Credit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(generalLedgerData?.entries || generalLedgerData?.lines || (Array.isArray(generalLedgerData) ? generalLedgerData : [])).slice(0, 100).map((e: any, idx: number) => (
+                      <tr key={e.id || idx} className="border-b border-slate-800/60 text-slate-200">
+                        <td className="py-2 pr-4 text-slate-400">{String(e.entryDate || e.date || '').slice(0, 10)}</td>
+                        <td className="py-2 pr-4 font-mono text-xs text-cyan-300">{e.entryNumber || e.journalEntryId || '—'}</td>
+                        <td className="py-2 pr-4">{e.description || e.accountName || 'Journal line'}</td>
+                        <td className="py-2 pr-4 text-right">{formatCurrency(Number(e.debit || e.totalDebit || 0))}</td>
+                        <td className="py-2 text-right">{formatCurrency(Number(e.credit || e.totalCredit || 0))}</td>
+                      </tr>
+                    ))}
+                    {!(generalLedgerData?.entries || generalLedgerData?.lines || (Array.isArray(generalLedgerData) ? generalLedgerData : [])).length && (
+                      <tr>
+                        <td colSpan={5} className="py-6 text-center text-slate-500">No general ledger entries found for this range.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {ledgerSubTab === 'aging' && (
+            <div className="rounded-2xl p-6 bg-slate-900/80 border border-slate-800 space-y-4">
+              <h3 className="text-lg font-semibold text-white">Accounts Receivable &amp; Payable Aging (as of {dateTo})</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-xs uppercase text-emerald-400 font-semibold mb-2">Receivables Aging (AR)</div>
+                  <div className="text-2xl font-bold text-white mb-2">
+                    {formatCurrency(Number(agingData?.receivables?.total ?? agingData?.totalReceivables ?? 0))}
+                  </div>
+                  <div className="text-xs text-slate-400 space-y-1">
+                    <div>Current: {formatCurrency(Number(agingData?.receivables?.buckets?.current ?? 0))}</div>
+                    <div>1–30d: {formatCurrency(Number(agingData?.receivables?.buckets?.['1_30'] ?? 0))} · 31–60d: {formatCurrency(Number(agingData?.receivables?.buckets?.['31_60'] ?? 0))}</div>
+                    <div>61–90d: {formatCurrency(Number(agingData?.receivables?.buckets?.['61_90'] ?? 0))} · 90+d: {formatCurrency(Number(agingData?.receivables?.buckets?.['90_plus'] ?? 0))}</div>
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-xs uppercase text-amber-400 font-semibold mb-2">Payables Aging (AP)</div>
+                  <div className="text-2xl font-bold text-white mb-2">
+                    {formatCurrency(Number(agingData?.payables?.total ?? agingData?.totalPayables ?? 0))}
+                  </div>
+                  <div className="text-xs text-slate-400 space-y-1">
+                    <div>Current: {formatCurrency(Number(agingData?.payables?.buckets?.current ?? 0))}</div>
+                    <div>1–30d: {formatCurrency(Number(agingData?.payables?.buckets?.['1_30'] ?? 0))} · 31–60d: {formatCurrency(Number(agingData?.payables?.buckets?.['31_60'] ?? 0))}</div>
+                    <div>61–90d: {formatCurrency(Number(agingData?.payables?.buckets?.['61_90'] ?? 0))} · 90+d: {formatCurrency(Number(agingData?.payables?.buckets?.['90_plus'] ?? 0))}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {ledgerSubTab === 'tax' && (
+            <div className="rounded-2xl p-6 bg-slate-900/80 border border-slate-800 space-y-4">
+              <h3 className="text-lg font-semibold text-white">Tax Summary ({dateFrom} to {dateTo})</h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-xs text-slate-400">Taxable Income</div>
+                  <div className="text-xl font-bold text-emerald-400 mt-1">
+                    {formatCurrency(Number(taxSummaryData?.taxableIncome ?? taxSummaryData?.totalRevenue ?? 0))}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-xs text-slate-400">Deductible Expenses</div>
+                  <div className="text-xl font-bold text-amber-400 mt-1">
+                    {formatCurrency(Number(taxSummaryData?.deductibleExpenses ?? taxSummaryData?.totalExpenses ?? 0))}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-xs text-slate-400">Estimated / Recorded Tax</div>
+                  <div className="text-xl font-bold text-cyan-400 mt-1">
+                    {formatCurrency(Number(taxSummaryData?.totalTax ?? taxSummaryData?.estimatedTax ?? 0))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

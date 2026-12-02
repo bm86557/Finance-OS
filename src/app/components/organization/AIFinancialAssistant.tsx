@@ -159,7 +159,43 @@ export function AIFinancialAssistant() {
   const aiInsights: AIInsight[] = analysis?.insights ?? [];
   const financialPatterns: FinancialPattern[] = analysis?.patterns ?? [];
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const chatStorageKey = `finance_os_ai_chat_${orgId || 'default'}`;
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+    try {
+      const saved = localStorage.getItem(`finance_os_ai_chat_${orgId || 'default'}`);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.slice(-50);
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(chatStorageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          setMessages(parsed.slice(-50));
+          return;
+        }
+      }
+      setMessages([]);
+    } catch {
+      setMessages([]);
+    }
+  }, [chatStorageKey]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(chatStorageKey, JSON.stringify(messages.slice(-50)));
+    } catch {
+      /* ignore quota errors */
+    }
+  }, [chatStorageKey, messages]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);

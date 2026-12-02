@@ -966,6 +966,17 @@ export function createApiV1Router(): Router {
       if (error) return fail(res, 500, 'Could not end sessions.');
     }
 
+    // Cryptographically revoke all other Supabase Auth sessions for this user while keeping current session alive (§20)
+    try {
+      const authHeader = String(req.headers.authorization || '');
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+      if (bearerToken && typeof (sb.auth.admin as any)?.signOut === 'function') {
+        await (sb.auth.admin as any).signOut(bearerToken, 'others');
+      }
+    } catch (signOutErr) {
+      console.warn('[sessions.end-others] Supabase signOut(others) non-fatal warning:', signOutErr);
+    }
+
     ok(res, null, `${toRemove.length} session(s) ended`);
   });
 

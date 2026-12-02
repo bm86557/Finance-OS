@@ -71,6 +71,8 @@ declare module 'express-serve-static-core' {
     authUser?: User;
     authSessionId?: string;
     orgMembership?: OrganizationMember;
+    orgEffectiveRole?: OrgRole;
+    orgCustomRolePermissions?: Record<string, string[]>;
     isSupportSession?: boolean;
   }
 }
@@ -81,14 +83,79 @@ export function isPlatformUser(user: User): boolean {
   return PLATFORM_ROLES.has(user.role);
 }
 
+function mapEffectiveRole(role: string | undefined, accessRole?: string | null): OrgRole {
+  const base = String(role || 'viewer').toLowerCase();
+  if (base === 'owner' || base === 'admin') return base;
+  const acc = String(accessRole || '').toLowerCase();
+  if (acc === 'org_admin' || acc === 'admin') return 'admin';
+  if (acc === 'accountant' || acc === 'manager' || acc === 'viewer') return acc as OrgRole;
+  if (base === 'accountant' || base === 'manager' || base === 'viewer' || base === 'employee' || base === 'member') {
+    return base as OrgRole;
+  }
+  return 'viewer';
+}
+
+function mapRoleToUiMatrixKey(effectiveRole: OrgRole): string {
+  if (effectiveRole === 'owner' || effectiveRole === 'admin') return 'org_admin';
+  if (effectiveRole === 'accountant') return 'accountant';
+  if (effectiveRole === 'viewer') return 'viewer';
+  return 'team_member';
+}
+
+export function resolveEffectivePermissions(req: Request): ReadonlySet<PermissionKey> {
+  const effectiveRole: OrgRole = req.orgEffectiveRole ?? ((req.orgMembership?.role as OrgRole | undefined) ?? 'viewer');
+  const basePerms = new Set<PermissionKey>(ROLE_PERMISSION_MATRIX[effectiveRole] ?? ROLE_PERMISSION_MATRIX.viewer);
+
+  if (effectiveRole === 'owner' || effectiveRole === 'admin') {
+    return basePerms;
+  }
+
+  const customMap = req.orgCustomRolePermissions;
+  const uiKey = mapRoleToUiMatrixKey(effectiveRole);
+  const customList = customMap && Array.isArray(customMap[uiKey]) ? customMap[uiKey] : null;
+  if (!customList) {
+    return basePerms;
+  }
+
+  const uiSet = new Set(customList.map((p) => String(p).toLowerCase()));
+  if (uiSet.has('all')) {
+    return ROLE_PERMISSION_MATRIX.admin;
+  }
+
+  const hasWriteUi =
+    uiSet.has('add_transaction') ||
+    uiSet.has('edit_transaction') ||
+    uiSet.has('categorize') ||
+    uiSet.has('manage_accounts') ||
+    uiSet.has('import_statements');
+  if (hasWriteUi) {
+    basePerms.add('finance:write_transactions');
+  } else {
+    basePerms.delete('finance:write_transactions');
+  }
+
+  if (uiSet.has('manage_accounts') || uiSet.has('edit_transaction') || uiSet.has('approve_transactions')) {
+    basePerms.add('finance:post_ledger');
+  }
+  if (uiSet.has('approve_transactions') || uiSet.has('manage_accounts')) {
+    basePerms.add('finance:approve');
+  }
+  if (uiSet.has('view_payroll') || uiSet.has('manage_payroll')) {
+    basePerms.add('payroll:read_confidential');
+  }
+  if (uiSet.has('manage_settings') || uiSet.has('manage_team')) {
+    basePerms.add('org:manage_settings');
+  }
+
+  return basePerms;
+}
+
 export function canViewConfidentialPayroll(req: Request): boolean {
-  const role = (req.orgMembership?.role as OrgRole | undefined) ?? 'viewer';
-  return ROLE_PERMISSION_MATRIX[role]?.has('payroll:read_confidential') ?? false;
+  return resolveEffectivePermissions(req).has('payroll:read_confidential');
 }
 
 export function canWriteFinance(req: Request): boolean {
-  const role = (req.orgMembership?.role as OrgRole | undefined) ?? 'viewer';
-  return ROLE_PERMISSION_MATRIX[role]?.has('finance:write_transactions') ?? false;
+  return resolveEffectivePermissions(req).has('finance:write_transactions');
 }
 
 /** Validates the Supabase access token and loads the caller's profile-backed identity. */
@@ -166,10 +233,12 @@ export async function requireOrgMembership(req: Request, res: Response, next: Ne
   }
 
   try {
-    const byId = await sb.from('organizations').select('id').eq('id', organizationId).maybeSingle();
-    const orgId = byId.data?.id ?? (
-      (await sb.from('organizations').select('id').eq('slug', organizationId).maybeSingle()).data?.id ?? null
-    );
+    const byId = await sb.from('organizations').select('id, settings').eq('id', organizationId).maybeSingle();
+    const bySlug = byId.data
+      ? null
+      : await sb.from('organizations').select('id, settings').eq('slug', organizationId).maybeSingle();
+    const orgRow = byId.data ?? bySlug?.data ?? null;
+    const orgId = orgRow?.id ?? null;
 
     if (!orgId) {
       console.warn('[auth] org lookup failed', {
@@ -181,12 +250,29 @@ export async function requireOrgMembership(req: Request, res: Response, next: Ne
       return;
     }
 
-    const { data: memberRow, error } = await sb
-      .from('organization_members')
-      .select('user_id, organization_id, role, portal_type, status, department, joined_at')
-      .eq('user_id', user.id)
-      .eq('organization_id', orgId)
-      .maybeSingle();
+    let memberRow: any = null;
+    let error: any = null;
+    {
+      const resWithAccess = await sb
+        .from('organization_members')
+        .select('user_id, organization_id, role, access_role, portal_type, status, department, joined_at')
+        .eq('user_id', user.id)
+        .eq('organization_id', orgId)
+        .maybeSingle();
+      if (resWithAccess.error && String(resWithAccess.error.message || '').includes('access_role')) {
+        const resFallback = await sb
+          .from('organization_members')
+          .select('user_id, organization_id, role, portal_type, status, department, joined_at')
+          .eq('user_id', user.id)
+          .eq('organization_id', orgId)
+          .maybeSingle();
+        memberRow = resFallback.data;
+        error = resFallback.error;
+      } else {
+        memberRow = resWithAccess.data;
+        error = resWithAccess.error;
+      }
+    }
 
     if (error) {
       console.error('[auth] membership lookup error:', error.message);
@@ -201,6 +287,7 @@ export async function requireOrgMembership(req: Request, res: Response, next: Ne
         return;
       }
 
+      const effectiveRole = mapEffectiveRole(memberRow.role, memberRow.access_role);
       req.orgMembership = {
         userId: user.id,
         organizationId: orgId,
@@ -210,6 +297,10 @@ export async function requireOrgMembership(req: Request, res: Response, next: Ne
         department: (memberRow.department as string) || undefined,
         joinedAt: memberRow.joined_at ?? new Date().toISOString(),
       };
+      req.orgEffectiveRole = effectiveRole;
+      if (orgRow?.settings && typeof orgRow.settings === 'object' && orgRow.settings.role_permissions) {
+        req.orgCustomRolePermissions = orgRow.settings.role_permissions as Record<string, string[]>;
+      }
       next();
       return;
     }
@@ -287,7 +378,8 @@ export function requireOrgRole(...roles: Array<OrgRole>) {
       return;
     }
     const membership = req.orgMembership;
-    if (!membership || !roles.includes(membership.role as OrgRole)) {
+    const effectiveRole = req.orgEffectiveRole ?? (membership?.role as OrgRole | undefined);
+    if (!membership || (!roles.includes(membership.role as OrgRole) && (!effectiveRole || !roles.includes(effectiveRole)))) {
       fail(res, 403, 'Insufficient role');
       return;
     }
@@ -295,7 +387,7 @@ export function requireOrgRole(...roles: Array<OrgRole>) {
   };
 }
 
-/** Enforces a specific permission from the Handoff v1.2 RBAC matrix. */
+/** Enforces a specific permission from the Handoff v1.2 RBAC matrix (respecting access_role & custom role_permissions). */
 export function requirePermission(permission: PermissionKey) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const user = req.authUser;
@@ -303,9 +395,8 @@ export function requirePermission(permission: PermissionKey) {
       fail(res, 401, 'Not authenticated');
       return;
     }
-    const role = (req.orgMembership?.role as OrgRole | undefined) ?? 'viewer';
-    const perms = ROLE_PERMISSION_MATRIX[role];
-    if (!perms || !perms.has(permission)) {
+    const perms = resolveEffectivePermissions(req);
+    if (!perms.has(permission)) {
       fail(res, 403, `Missing required permission: ${permission}`);
       return;
     }
