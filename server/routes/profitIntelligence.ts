@@ -8,6 +8,7 @@
 import { Router, type Request, type Response } from 'express';
 import { ok, fail } from '../lib/http.js';
 import { getSupabaseAdminClient } from '../lib/supabaseAdmin.js';
+import { fetchAllOrgTransactionsSafe } from '../lib/scaledQueryHelper.js';
 import { requirePermission } from '../middleware/auth.js';
 import { logAuditEvent } from '../lib/auditLogger.js';
 import { convertCurrency } from '../lib/fxConverter.js';
@@ -55,21 +56,16 @@ export function createProfitIntelligenceRouter(): Router {
         const [
           { data: allocRows },
           { data: accRows },
-          { data: txns, error: txnErr },
+          txns,
           { data: categories },
           { data: orgRow },
         ] = await Promise.all([
           sb.from('overhead_allocations').select('*').eq('organization_id', orgId),
           sb.from('accounts').select('*').eq('organization_id', orgId),
-          sb.from('transactions').select('*').eq('organization_id', orgId),
+          fetchAllOrgTransactionsSafe(sb, orgId),
           sb.from('categories').select('*').eq('organization_id', orgId),
           sb.from('organizations').select('currency').eq('id', orgId).maybeSingle(),
         ]);
-
-        if (txnErr) {
-          console.error('[profitIntelligence.summary] Supabase transactions error:', txnErr.message);
-          return fail(res, 500, txnErr.message);
-        }
 
         const orgCurrency = String(orgRow?.currency || 'USD').toUpperCase();
         const allTxns = txns || [];

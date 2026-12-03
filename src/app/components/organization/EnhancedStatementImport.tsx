@@ -443,6 +443,7 @@ export function EnhancedStatementImport({
           if (dupRes.success && Array.isArray(dupRes.data) && dupRes.data.length > 0) {
             const dupIndices = new Set<number>(
               dupRes.data
+                .filter((d: any) => Boolean(d.is_duplicate ?? d.isDuplicate))
                 .map((d: any) => Number(d.row_index ?? d.rowIndex))
                 .filter((n: number) => Number.isFinite(n)),
             );
@@ -854,11 +855,14 @@ export function EnhancedStatementImport({
         t1.push(t);
       } else if (!t.placement && conf >= 85 && hasAssignedCategory && !hasRiskFlags && !hasProposedCategory) {
         t1.push(t);
-      } else if (hasProposedCategory || t.placement === 'bulk_review' || (conf >= 50 && !hasRiskFlags)) {
+      } else if (t.placement === 'manual_review' || hasRiskFlags || (t.placement !== 'bulk_review' && conf < 50)) {
+        // Tier 3: Low-confidence (<50%), cross-world ambiguity, conflicts, or risk-flagged manual review
+        t3.push(t);
+      } else if (t.placement === 'bulk_review' || hasProposedCategory || conf >= 50) {
         // Tier 2: Grouped exceptions (medium confidence or proposed new category groups)
         t2Candidates.push(t);
       } else {
-        // Tier 3: Low-confidence, cross-world ambiguity, conflicts, or risk-flagged manual review
+        // Tier 3 fallback
         t3.push(t);
       }
     }

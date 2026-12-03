@@ -112,12 +112,12 @@ export async function postTransactionToJournal(
       return { success: false, error: periodCheck.error };
     }
 
-    // Idempotency check (§33 #7): If journal entry already exists for this transaction, return early
+    // Idempotency check (§33 #7): If journal entry already exists for this transaction/transfer, return early
     const { data: existingJe } = await sb
       .from('journal_entries')
       .select('id')
       .eq('organization_id', orgId)
-      .eq('source_type', 'transaction')
+      .in('source_type', ['transaction', 'transfer'])
       .eq('source_id', txn.id)
       .maybeSingle();
 
@@ -145,7 +145,7 @@ export async function postTransactionToJournal(
       categoryAccountId = catRow?.account_id ?? null;
     }
 
-    const isTransfer = Boolean(
+    let isTransfer = Boolean(
       (txn as any).isTransfer ||
       (txn as any).is_transfer ||
       (txn as any).transferGroupId ||
@@ -153,6 +153,23 @@ export async function postTransactionToJournal(
       txn.type === 'transfer' ||
       (Array.isArray((txn as any).tags) && (txn as any).tags.includes('transfer'))
     );
+
+    // Defense-in-depth (§8, §23 F-01): Verify authoritative transfer flags on the stored transaction row
+    // so callers that pass a partial DTO cannot accidentally post an ATM/bank transfer to an Expense GL account.
+    if (!isTransfer && txn.id) {
+      const { data: dbTxn } = await sb
+        .from('transactions')
+        .select('is_transfer, transfer_group_id, tags')
+        .eq('id', txn.id)
+        .eq('organization_id', orgId)
+        .maybeSingle();
+      if (dbTxn) {
+        const dbTags = Array.isArray((dbTxn as any).tags) ? (dbTxn as any).tags : [];
+        if (dbTxn.is_transfer || dbTxn.transfer_group_id || dbTags.includes('transfer')) {
+          isTransfer = true;
+        }
+      }
+    }
 
     // Fallback Chart of Accounts lookup if unlinked
     let resolvedBankAccountId: string;

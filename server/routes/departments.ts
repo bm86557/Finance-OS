@@ -9,6 +9,7 @@ import { Router, type Request, type Response } from 'express';
 import type { Department } from '../../src/services/types.js';
 import { ok, created, notFound, fail } from '../lib/http.js';
 import { getSupabaseAdminClient } from '../lib/supabaseAdmin.js';
+import { fetchAllOrgTransactionsSafe } from '../lib/scaledQueryHelper.js';
 import { convertCurrency } from '../lib/fxConverter.js';
 import { requirePermission } from '../middleware/auth.js';
 import { logAuditEvent } from '../lib/auditLogger.js';
@@ -79,7 +80,7 @@ export async function calculateDepartmentProfitability(
       const [
         { data: orgRows },
         { data: sbDepts },
-        { data: sbTxns },
+        sbTxns,
         { data: sbMembers },
         { data: sbProjects },
         { data: sbAllocs },
@@ -90,7 +91,7 @@ export async function calculateDepartmentProfitability(
       ] = await Promise.all([
         sb.from('organizations').select('base_currency, currency').eq('id', orgId),
         sb.from('departments').select('*').eq('organization_id', orgId).order('name', { ascending: true }),
-        sb.from('transactions').select('*').eq('organization_id', orgId),
+        fetchAllOrgTransactionsSafe(sb, orgId),
         sb.from('organization_members').select('*').eq('organization_id', orgId),
         sb.from('projects').select('*').eq('organization_id', orgId),
         sb.from('overhead_allocations').select('*').eq('organization_id', orgId),

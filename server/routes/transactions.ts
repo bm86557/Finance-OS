@@ -1102,7 +1102,10 @@ export function createTransactionsRouter(): Router {
         type: targetTxn.type,
         description: targetTxn.description || targetTxn.narration,
         world_scope: targetTxn.worldScope || 'business',
-      }, req.authUser?.id);
+        isTransfer: Boolean((targetTxn as any).isTransfer || (targetTxn as any).is_transfer),
+        transferGroupId: (targetTxn as any).transferGroupId || (targetTxn as any).transfer_group_id || null,
+        tags: Array.isArray((targetTxn as any).tags) ? (targetTxn as any).tags : undefined,
+      } as any, req.authUser?.id);
 
       if (!posting.success) {
         return fail(res, 500, posting.error || 'Failed to post transaction to journal');

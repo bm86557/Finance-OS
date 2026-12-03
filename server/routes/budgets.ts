@@ -13,6 +13,7 @@
 import { Router, type Request, type Response } from 'express';
 import type { Budget } from '../../src/services/types.js';
 import { ok, created, notFound, fail } from '../lib/http.js';
+import { fetchAllOrgTransactionsSafe } from '../lib/scaledQueryHelper.js';
 import { getSupabaseAdminClient } from '../lib/supabaseAdmin.js';
 import { convertCurrency } from '../lib/fxConverter.js';
 import { requirePermission } from '../middleware/auth.js';
@@ -203,9 +204,9 @@ export async function ensureFreshSpend(sb: ReturnType<typeof getSupabaseAdminCli
 
   // Direct calculation fallback or refinement
   try {
-    const [{ data: budgets }, { data: txns }, { data: projects }] = await Promise.all([
+    const [{ data: budgets }, txns, { data: projects }] = await Promise.all([
       sb.from('budgets').select('*').eq('organization_id', orgId),
-      sb.from('transactions').select('*').eq('organization_id', orgId).eq('type', 'debit'),
+      fetchAllOrgTransactionsSafe(sb, orgId, { type: 'debit' }),
       sb.from('projects').select('id, department_id').eq('organization_id', orgId),
     ]);
 

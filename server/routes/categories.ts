@@ -7,6 +7,7 @@ import { Router, type Request, type Response } from 'express';
 import type { Category } from '../../src/services/types.js';
 import { ok, created, notFound, fail } from '../lib/http.js';
 import { getSupabaseAdminClient } from '../lib/supabaseAdmin.js';
+import { fetchOrgCategoryTotalsRpc, fetchAllOrgTransactionsSafe } from '../lib/scaledQueryHelper.js';
 import { requirePermission } from '../middleware/auth.js';
 import { logAuditEvent } from '../lib/auditLogger.js';
 
@@ -49,16 +50,38 @@ export function createCategoriesRouter(): Router {
     const sb = getSupabaseAdminClient();
     if (!sb) return fail(res, 503, 'Database unavailable');
 
-    const [{ data: catData, error: catErr }, { data: txnData, error: txnErr }] = await Promise.all([
+    const [{ data: catData, error: catErr }, rpcTotals] = await Promise.all([
       sb.from('categories').select('*').eq('organization_id', orgId),
-      sb.from('transactions').select('category_id, amount').eq('organization_id', orgId),
+      fetchOrgCategoryTotalsRpc(sb, orgId, { world: 'all' }),
     ]);
 
     if (catErr) return fail(res, 500, catErr.message);
-    if (txnErr) return fail(res, 500, txnErr.message);
 
     const categories = (catData || []).map(mapDbToDomainCategory);
-    const orgTxns = txnData || [];
+
+    if (rpcTotals) {
+      const byCat = new Map<string, { count: number; total: number }>();
+      for (const row of rpcTotals) {
+        if (!row.category_id) continue;
+        const cur = byCat.get(row.category_id) || { count: 0, total: 0 };
+        cur.count += row.txn_count;
+        cur.total += row.total_debit + row.total_credit;
+        byCat.set(row.category_id, cur);
+      }
+      const stats = categories.map(cat => {
+        const agg = byCat.get(cat.id) || { count: 0, total: 0 };
+        return {
+          categoryId: cat.id,
+          categoryName: cat.name,
+          transactionCount: agg.count,
+          totalAmount: Math.round(agg.total * 100) / 100,
+          type: cat.type,
+        };
+      });
+      return ok(res, stats);
+    }
+
+    const orgTxns = await fetchAllOrgTransactionsSafe(sb, orgId, { select: 'category_id, amount' });
 
     const stats = categories.map(cat => {
       const catTxns = orgTxns.filter(t => (t.category_id || (t as any).categoryId) === cat.id);

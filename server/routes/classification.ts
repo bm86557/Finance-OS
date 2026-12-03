@@ -754,10 +754,10 @@ export function createClassificationRouter(): Router {
                 item.confidence >= tenantPolicy.mediumThreshold ? 'medium' : 'low';
 
             const placement =
-              proposedNewCategory
-                ? 'bulk_review'
-                : (riskFlags.length > 0 || confidenceBand === 'low'
-                  ? 'manual_review'
+              riskFlags.length > 0 || confidenceBand === 'low'
+                ? 'manual_review'
+                : (proposedNewCategory
+                  ? 'bulk_review'
                   : (confidenceBand === 'high' && tenantPolicy.allowsAutoApproval ? 'auto_approved' : 'bulk_review'));
 
             const aiAlts = (item.alternatives || []).map(alt => {
@@ -1075,7 +1075,10 @@ export function createClassificationRouter(): Router {
           type: txn.type === 'credit' ? 'credit' : 'debit',
           description: txn.description || narration,
           world_scope: resolvedWorld,
-        }, callerUserId);
+          is_transfer: Boolean((txn as any).is_transfer),
+          transfer_group_id: (txn as any).transfer_group_id || null,
+          tags: Array.isArray((txn as any).tags) ? (txn as any).tags : undefined,
+        } as any, callerUserId);
       }
 
       // 6. Record immutable classification_evidence (§11)

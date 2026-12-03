@@ -23,6 +23,7 @@
  */
 
 import { getSupabaseAdminClient } from '../lib/supabaseAdmin.js';
+import { fetchAllOrgTransactionsSafe, fetchOrgMonthlySummaryRpc } from '../lib/scaledQueryHelper.js';
 import { convertCurrency } from '../lib/fxConverter.js';
 import { allocateOverheadPools, isCoveredByDeclaredOverheadPool, resolveCostingPeriod, type DepartmentDriverStats } from './costingEngine.js';
 import { computeOrgProjectsProfitability } from './projectScheduleCostEngine.js';
@@ -370,7 +371,7 @@ export async function buildOrganizationFinancialDossier(
     try {
       const results = await Promise.all([
         sb.from('organizations').select('*').eq('id', orgId),
-        sb.from('transactions').select('*').eq('organization_id', orgId),
+        fetchAllOrgTransactionsSafe(sb, orgId, { maxRows: 5000 }).then((data) => ({ data })),
         sb.from('accounts').select('*').eq('organization_id', orgId).eq('is_active', true),
         sb.from('bank_accounts').select('*').eq('organization_id', orgId).eq('is_active', true),
         sb.from('loans').select('*').eq('organization_id', orgId),
